@@ -4,61 +4,148 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const zlib = require('zlib');
+const dgram = require('dgram');
+const os = require('os');
 const WebSocket = require('ws');
 
-const PORT = 8081;
+const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8081;
+const DISCOVERY_PORT = process.env.DISCOVERY_PORT ? parseInt(process.env.DISCOVERY_PORT, 10) : 41234;
+const HOST_NAME = process.env.HOST_NAME || `${os.hostname()} (电脑主机)`;
+const DEBUG = process.env.DEBUG === '1' || process.env.DEBUG === 'true';
+const PROJECT_ROOT = path.resolve(__dirname);
+
+function debugLog(...args) {
+    if (DEBUG) console.log(...args);
+}
 
 // ==================== HTTP服务器 ====================
 const server = http.createServer((req, res) => {
-    console.log(`HTTP请求: ${req.url}`);
+    let pathname;
+    try {
+        const parsedUrl = new URL(req.url || '/', 'http://localhost');
+        pathname = decodeURIComponent(parsedUrl.pathname);
+    } catch (e) {
+        res.writeHead(400);
+        res.end('Bad Request');
+        return;
+    }
 
-    // 解码URL（处理中文文件名）
-    const decodedUrl = decodeURIComponent(req.url);
+    debugLog(`HTTP请求: ${pathname}`);
 
-    if (req.url === '/' || req.url === '/index.html') {
-        const htmlPath = path.join(__dirname, 'majiang-lan.html');
+    if (pathname === '/' || pathname === '/index.html') {
+        const htmlPath = path.join(PROJECT_ROOT, 'majiang-lan.html');
         fs.readFile(htmlPath, (err, data) => {
             if (err) {
                 res.writeHead(404);
                 res.end('游戏文件未找到');
                 return;
             }
-            res.writeHead(200, {
-                'Content-Type': 'text/html; charset=utf-8'
-            });
-            res.end(data);
+            const acceptEncoding = req.headers['accept-encoding'] || '';
+            if (/\bgzip\b/i.test(acceptEncoding)) {
+                zlib.gzip(data, (gzipErr, compressed) => {
+                    if (gzipErr) {
+                        res.writeHead(200, {
+                            'Content-Type': 'text/html; charset=utf-8',
+                            'Vary': 'Accept-Encoding',
+                            'Cache-Control': 'no-store, no-cache, must-revalidate'
+                        });
+                        res.end(data);
+                        return;
+                    }
+                    res.writeHead(200, {
+                        'Content-Type': 'text/html; charset=utf-8',
+                        'Content-Encoding': 'gzip',
+                        'Vary': 'Accept-Encoding',
+                        'Cache-Control': 'no-store, no-cache, must-revalidate'
+                    });
+                    res.end(compressed);
+                });
+            } else {
+                res.writeHead(200, {
+                    'Content-Type': 'text/html; charset=utf-8',
+                    'Vary': 'Accept-Encoding',
+                    'Cache-Control': 'no-store, no-cache, must-revalidate'
+                });
+                res.end(data);
+            }
         });
-    } else if (req.url === '/favicon.ico') {
+    } else if (pathname === '/api/host-info') {
+        const localIP = getLocalIP();
+        const tableList = Array.from(tables.values()).map(t => t.getTableInfo());
+        const humanCount = Array.from(tables.values()).reduce((sum, t) => {
+            return sum + Array.from(t.players.values()).filter(p => !p.isAI && p.ws && p.ws.readyState === WebSocket.OPEN).length;
+        }, 0);
+        res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Origin': '*'
+        });
+        res.end(JSON.stringify({
+            app: 'tongcheng-majiang',
+            protocolVersion: 2,
+            hostName: HOST_NAME,
+            platform: 'pc',
+            ip: localIP,
+            port: PORT,
+            playerCount: humanCount,
+            tableCount: tableList.length,
+            tables: tableList
+        }));
+    } else if (pathname === '/favicon.ico') {
         res.writeHead(204);
         res.end();
-    } else if (decodedUrl.endsWith('.jpg') || decodedUrl.endsWith('.jpeg') || decodedUrl.endsWith('.png') || decodedUrl.endsWith('.gif')) {
-        // 处理图片文件（过滤路径遍历攻击）
-        const safePath = decodedUrl.replace(/\.\./g, '').replace(/\\/g, '/');
-        const imagePath = path.join(__dirname, safePath);
-        // 确保解析后的路径仍在项目目录内
-        if (!imagePath.startsWith(__dirname)) {
+    } else if (/\.(jpg|jpeg|png|gif)$/i.test(pathname)) {
+        // 处理图片文件（严格校验路径仍在项目目录内）
+        const normalizedRel = pathname.replace(/\\/g, '/').replace(/^\/+/, '');
+        const imagePath = path.resolve(PROJECT_ROOT, normalizedRel);
+        if (imagePath !== PROJECT_ROOT && !imagePath.startsWith(PROJECT_ROOT + path.sep)) {
             res.writeHead(403);
             res.end('Forbidden');
             return;
         }
-        fs.readFile(imagePath, (err, data) => {
-            if (err) {
-                console.log(`图片未找到: ${imagePath}`);
+        fs.stat(imagePath, (statErr, stats) => {
+            if (statErr || !stats.isFile()) {
+                debugLog(`图片未找到: ${imagePath}`);
                 res.writeHead(404);
                 res.end('图片未找到');
                 return;
             }
-            const ext = path.extname(decodedUrl).toLowerCase();
-            const contentTypes = {
-                '.jpg': 'image/jpeg',
-                '.jpeg': 'image/jpeg',
-                '.png': 'image/png',
-                '.gif': 'image/gif'
-            };
-            res.writeHead(200, {
-                'Content-Type': contentTypes[ext] || 'application/octet-stream'
+            const etag = `"${Math.floor(stats.mtimeMs)}-${stats.size}"`;
+            const ifNoneMatch = req.headers['if-none-match'];
+            if (ifNoneMatch) {
+                const tags = ifNoneMatch.split(',').map(t => t.trim());
+                if (tags.includes(etag) || tags.includes(`W/${etag}`) || tags.includes('*')) {
+                    res.writeHead(304, {
+                        'ETag': etag,
+                        'Cache-Control': 'public, max-age=86400'
+                    });
+                    res.end();
+                    return;
+                }
+            }
+            fs.readFile(imagePath, (err, data) => {
+                if (err) {
+                    debugLog(`图片未找到: ${imagePath}`);
+                    res.writeHead(404);
+                    res.end('图片未找到');
+                    return;
+                }
+                const ext = path.extname(imagePath).toLowerCase();
+                const contentTypes = {
+                    '.jpg': 'image/jpeg',
+                    '.jpeg': 'image/jpeg',
+                    '.png': 'image/png',
+                    '.gif': 'image/gif'
+                };
+                res.writeHead(200, {
+                    'Content-Type': contentTypes[ext] || 'application/octet-stream',
+                    'ETag': etag,
+                    'Cache-Control': 'public, max-age=86400'
+                });
+                res.end(data);
             });
-            res.end(data);
         });
     } else {
         res.writeHead(404);
@@ -67,15 +154,12 @@ const server = http.createServer((req, res) => {
 });
 
 // ==================== WebSocket服务器 ====================
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({ server, maxPayload: 64 * 1024 });
 
 // 游戏房间管理
 const tables = new Map();
 const playerToTable = new Map();
 let tableCounter = 0;
-
-// 所有已登录的客户端（用于广播牌桌列表）
-const loggedInClients = new Set();
 
 // ==================== 牌面常量 ====================
 const SUITS = ['筒', '条', '万'];
@@ -155,7 +239,12 @@ class GameTable {
         this.players = new Map(); // playerId -> player info
         this.spectators = new Map();
         this.maxPlayers = 4;
+        this.hostId = null; // 房主 playerId（首位入座真人，离席自动顺延）
         this.gameTimer = null; // 游戏计时器
+        this.destroyed = false;
+        this.timers = new Set(); // 追踪所有延时定时器，销毁时统一清理
+        this.aiCheckTimer = null;
+        this.disconnectCleanupTimer = null;
 
         // 周期（头）相关属性
         this.cycleStartTime = null; // 周期开始时间
@@ -194,6 +283,38 @@ class GameTable {
         };
     }
 
+    // 调度可清理的定时器
+    scheduleTimeout(fn, delay) {
+        if (this.destroyed) return null;
+        const t = setTimeout(() => {
+            this.timers.delete(t);
+            if (!this.destroyed) fn();
+        }, delay);
+        this.timers.add(t);
+        return t;
+    }
+
+    // 销毁牌桌并清理所有定时器，防止内存泄漏
+    destroy() {
+        this.destroyed = true;
+        if (this.gameTimer) {
+            clearInterval(this.gameTimer);
+            this.gameTimer = null;
+        }
+        if (this.aiCheckTimer) {
+            clearTimeout(this.aiCheckTimer);
+            this.aiCheckTimer = null;
+        }
+        if (this.disconnectCleanupTimer) {
+            clearTimeout(this.disconnectCleanupTimer);
+            this.disconnectCleanupTimer = null;
+        }
+        for (const t of this.timers) {
+            clearTimeout(t);
+        }
+        this.timers.clear();
+    }
+
     // 获取按座位排序的玩家ID数组
     getSortedPlayerIds() {
         return Array.from(this.players.entries())
@@ -202,12 +323,13 @@ class GameTable {
     }
 
     // 添加玩家
-    addPlayer(ws, playerId, playerName, seatNum = null) {
+    addPlayer(ws, playerId, playerName, seatNum = null, reconnectToken = null) {
         if (this.players.size >= this.maxPlayers) return false;
         if (this.gameState.started) return false;
 
         let actualSeat;
-        if (seatNum !== null && seatNum >= 1 && seatNum <= 4) {
+        if (seatNum !== null && seatNum !== undefined) {
+            if (!Number.isInteger(seatNum) || seatNum < 1 || seatNum > 4) return false;
             const occupied = Array.from(this.players.values()).some(p => p.seatNum === seatNum);
             if (occupied) return false;
             actualSeat = seatNum;
@@ -227,16 +349,37 @@ class GameTable {
             name: playerName,
             seatNum: actualSeat,
             ready: false,
-            isAI: false
+            isAI: false,
+            reconnectToken: reconnectToken || crypto.randomBytes(16).toString('hex')
         });
+
+        // 首位入座真人自动成为房主
+        if (!this.hostId || !this.players.has(this.hostId)) {
+            this.hostId = playerId;
+        }
 
         return true;
     }
 
-    // 移除玩家
+    // 移除玩家（若房主离开则自动将房主顺延给下一位真人）
     removePlayer(playerId) {
         this.players.delete(playerId);
+        if (this.hostId === playerId) {
+            const nextHuman = Array.from(this.players.values()).find(p => !p.isAI);
+            this.hostId = nextHuman ? nextHuman.id : null;
+        }
         return this.players.size === 0;
+    }
+
+    // 房主移除最后添加的一个AI
+    removeOneAI() {
+        if (this.gameState.started) return false;
+        const aiList = Array.from(this.players.values()).filter(p => p.isAI);
+        if (aiList.length === 0) return false;
+        const lastAi = aiList[aiList.length - 1];
+        this.players.delete(lastAi.id);
+        this.roundReadyPlayers.delete(lastAi.id);
+        return true;
     }
 
     // 检查是否所有玩家都已断开连接
@@ -255,14 +398,17 @@ class GameTable {
 
     // 设置准备状态
     setPlayerReady(playerId, ready) {
+        if (this.gameState.roundPhase !== 'waiting' && this.gameState.roundPhase !== 'ended') {
+            return;
+        }
         const player = this.players.get(playerId);
         if (player) {
-            player.ready = ready;
+            player.ready = !!ready;
 
             // 局间准备：同步更新 roundReadyPlayers
-            if (this.gameState.roundPhase === 'ended' && ready) {
+            if (this.gameState.roundPhase === 'ended' && player.ready) {
                 this.roundReadyPlayers.add(playerId);
-            } else if (this.gameState.roundPhase === 'ended' && !ready) {
+            } else if (this.gameState.roundPhase === 'ended' && !player.ready) {
                 this.roundReadyPlayers.delete(playerId);
             }
 
@@ -271,25 +417,13 @@ class GameTable {
         }
     }
 
-    // 检查是否可以开始游戏
+    // 检查是否可以开始游戏（不再自动补AI，由房主手动添加AI或等待4名真人）
     checkStartGame() {
         const humans = Array.from(this.players.values()).filter(p => !p.isAI);
-        const allHumansReady = humans.length > 0 && humans.every(p => p.ready);
         const humanCount = humans.length;
+        const allReady = this.players.size === 4 && Array.from(this.players.values()).every(p => p.ready);
 
-        // 所有真人准备后，自动补充AI到4人
-        if (allHumansReady && this.players.size < 4) {
-            const aiNeeded = 4 - this.players.size;
-            for (let i = 0; i < aiNeeded; i++) {
-                this.addAIPlayer();
-            }
-            console.log(`牌桌${this.tableNumber} 真人全部准备，自动补充${aiNeeded}个AI`);
-            this.broadcastPlayerList();
-        }
-
-        const allReady = Array.from(this.players.values()).every(p => p.ready);
-
-        console.log(`checkStartGame: allReady=${allReady}, players=${this.players.size}, humans=${humanCount}, roundPhase=${this.gameState.roundPhase}`);
+        debugLog(`checkStartGame: allReady=${allReady}, players=${this.players.size}, humans=${humanCount}, roundPhase=${this.gameState.roundPhase}`);
 
         if (this.gameState.roundPhase === 'waiting' || !this.gameState.started) {
             // 新游戏或新一周期的开始
@@ -309,13 +443,22 @@ class GameTable {
                 }
                 console.log(`牌桌${this.tableNumber} 所有人已准备，开始掷骰子阶段`);
                 this.startDicePhase();
-                // 游戏开始后广播牌桌列表，让大厅看到状态更新并自动创建新空桌
+                // 游戏开始后自动补充新空桌并广播牌桌列表
+                ensureEmptyTable();
                 broadcastTableList();
             }
         } else if (this.gameState.roundPhase === 'ended') {
             // 局间准备，检查所有人是否都准备了
             const allRoundReady = this.roundReadyPlayers.size === this.players.size;
             if (allRoundReady) {
+                // 检查1小时周期（头）是否到期，到期后开启新周期并随机换座
+                if (this.cycleStartTime && (Date.now() - this.cycleStartTime >= this.cycleDuration)) {
+                    this.cycleStartTime = Date.now();
+                    this.currentRound = 0;
+                    this.lastWinner = null;
+                    this.randomizeSeats();
+                    console.log(`牌桌${this.tableNumber} 周期已满1小时，开启新周期并随机换座`);
+                }
                 this.startDicePhase();
             }
         }
@@ -451,7 +594,7 @@ class GameTable {
             this.broadcastDiceState();
 
             // 检查是否轮到AI掷第二次骰子
-            setTimeout(() => this.checkAITurn(), 500);
+            this.scheduleTimeout(() => this.checkAITurn(), 500);
 
             return { success: true, phase: 1, values };
 
@@ -466,7 +609,7 @@ class GameTable {
             this.determineWildCard();
 
             // 开始发牌
-            setTimeout(() => {
+            this.scheduleTimeout(() => {
                 this.startDealCards();
             }, 1000);
 
@@ -753,9 +896,10 @@ class GameTable {
         this.gameState.shownCardIndex = shownCardNewIndex;
         this.gameState.wallState = { 1: { start: 1, count: 17 }, 2: { start: 1, count: 17 }, 3: { start: 1, count: 17 }, 4: { start: 1, count: 17 } };
 
-        // 逆时针发牌顺序：东(座位1)→南(座位2)→西(座位3)→北(座位4)
-        // playerIds已按座位号排序，直接使用即为逆时针顺序
-        const dealOrder = playerIds;
+        // 从头家（庄家）开始逆时针发牌（playerIds 已按座位号 1→2→3→4 逆时针排序）
+        const dIdx = this.gameState.dealer >= 0 && this.gameState.dealer < playerIds.length
+            ? this.gameState.dealer : 0;
+        const dealOrder = [...playerIds.slice(dIdx), ...playerIds.slice(0, dIdx)];
 
         // 辅助函数：发牌时跳过亮牌（使用 shift 从头部取牌，正向抓牌）
         const drawCardSkipShown = () => {
@@ -802,6 +946,7 @@ class GameTable {
 
         for (let round = 0; round < 3; round++) {
             for (const pid of dealOrder) {
+                if (this.destroyed) return;
                 for (let i = 0; i < 4; i++) {
                     const card = drawCardSkipShown();
                     if (card) this.gameState.hands[pid].push(card);
@@ -809,19 +954,22 @@ class GameTable {
                 dealStep++;
                 this.updateWallState(); // 使用统一的牌墙更新逻辑
                 broadcastDealProgress(dealStep, totalSteps);
-                await new Promise(r => setTimeout(r, 150)); // 延迟150ms
+                await new Promise(r => this.scheduleTimeout(r, 150)); // 延迟150ms
             }
         }
 
         // 每人1张
         for (const pid of dealOrder) {
+            if (this.destroyed) return;
             const card = drawCardSkipShown();
             if (card) this.gameState.hands[pid].push(card);
             dealStep++;
             this.updateWallState(); // 使用统一的牌墙更新逻辑
             broadcastDealProgress(dealStep, totalSteps);
-            await new Promise(r => setTimeout(r, 100));
+            await new Promise(r => this.scheduleTimeout(r, 100));
         }
+
+        if (this.destroyed) return;
 
         // 庄家多拿1张
         const dealerPid = playerIds[this.gameState.dealer];
@@ -894,7 +1042,7 @@ class GameTable {
         // 确定庄家
         const playerIds = this.getSortedPlayerIds();
 
-        if (this.currentRound === 0 || this.currentRound === 1) {
+        if (this.currentRound === 0) {
             // 周期第一局：座东的玩家坐庄
             const dongPlayer = Array.from(this.players.values()).find(p => p.seatNum === 1);
             if (dongPlayer) {
@@ -920,18 +1068,6 @@ class GameTable {
         console.log(`牌桌${this.tableNumber} 第${this.currentRound}局，庄家座位: ${this.gameState.dealerSeat}`);
     }
 
-    // 获取按座位排序的玩家ID数组（辅助方法）
-    getSortedPlayerIds() {
-        return Array.from(this.players.entries())
-            .sort((a, b) => a[1].seatNum - b[1].seatNum)
-            .map(([id]) => id);
-    }
-
-    // 处理骰子掷出
-    handleDiceRoll(playerId, values) {
-        return this.rollDice(playerId, values);
-    }
-
     // 检查并执行胡牌
     checkAndHu(playerId) {
         // 必须是当前出牌的玩家才能胡牌
@@ -941,18 +1077,12 @@ class GameTable {
 
         const hand = this.gameState.hands[playerId];
         const showedCards = this.gameState.showedCards[playerId] || { fa: [], gang: [] };
-        const gangCount = (showedCards.gang || []).length;
-        const requiredHandSize = 14 - gangCount * 3;
-        if (!hand || hand.length < requiredHandSize) return false;
+        const gangList = showedCards.gang || [];
+        const requiredHandSize = 14 - gangList.length * 3;
+        if (!hand || hand.length !== requiredHandSize) return false;
 
-        // 将杠牌中的3张（视为刻子）加回手牌，使总数凑到14张
-        const fullHand = [...hand];
-        for (const gangCards of (showedCards.gang || [])) {
-            fullHand.push(gangCards[0], gangCards[1], gangCards[2]);
-        }
-
-        // 使用胡牌判定引擎
-        if (!canHu(fullHand, this.gameState.wildCard)) return false;
+        // 使用胡牌判定引擎（暗杠作为锁定面子处理，不拆回手牌）
+        if (!canHu(hand, this.gameState.wildCard, gangList)) return false;
 
         const player = this.players.get(playerId);
         const score = calculateScore(showedCards);
@@ -987,18 +1117,45 @@ class GameTable {
         }
 
         // 收集胡牌详细信息
-        const roundDetail = {};
+        const roundDetail = {
+            wildCard: this.gameState.wildCard || null
+        };
         if (winnerId) {
             const showedCards = this.gameState.showedCards[winnerId] || { fa: [], gang: [] };
             const baseScore = 1 + (showedCards.fa || []).length + (showedCards.gang || []).length * 2;
             const winnerHand = this.gameState.hands[winnerId] || [];
             roundDetail.winnerHand = winnerHand;
-            roundDetail.winnerHandGroups = groupHuCards(winnerHand, this.gameState.wildCard);
+            roundDetail.winnerHandGroups = groupHuCards(winnerHand, this.gameState.wildCard, showedCards.gang || []);
             roundDetail.winnerShowed = showedCards;
-            roundDetail.wildCard = this.gameState.wildCard;
             roundDetail.baseScore = baseScore;
             roundDetail.totalScore = score;
         }
+
+        // 收集所有玩家的手牌与展示牌（胡牌或流局时全员亮牌）
+        const playerIds = this.getSortedPlayerIds();
+        const allHands = playerIds.map((pid, idx) => {
+            const p = this.players.get(pid);
+            const rawHand = [...(this.gameState.hands[pid] || [])];
+            const suitOrder = { '筒': 1, '条': 2, '万': 3, '风': 4, '箭': 5 };
+            rawHand.sort((a, b) => {
+                const aw = this.isWildCard(a) ? 0 : 1;
+                const bw = this.isWildCard(b) ? 0 : 1;
+                if (aw !== bw) return aw - bw;
+                const sa = suitOrder[a.suit] || 9;
+                const sb = suitOrder[b.suit] || 9;
+                if (sa !== sb) return sa - sb;
+                if (typeof a.rank === 'number' && typeof b.rank === 'number') return a.rank - b.rank;
+                return String(a.rank).localeCompare(String(b.rank));
+            });
+            return {
+                id: pid,
+                name: p?.name || '',
+                seatNum: p?.seatNum || (idx + 1),
+                isWinner: pid === winnerId,
+                hand: rawHand,
+                showedCards: this.gameState.showedCards[pid] || { fa: [], gang: [] }
+            };
+        });
 
         // 收集所有玩家的弃牌（正面展示）
         const allDiscarded = {};
@@ -1018,6 +1175,7 @@ class GameTable {
                 isDraw: !winnerId,
                 totalScores: scores,
                 roundDetail,
+                allHands,
                 allDiscarded
             }
         });
@@ -1033,16 +1191,11 @@ class GameTable {
     checkPlayerCanHu(playerId) {
         const hand = this.gameState.hands[playerId];
         const showedCards = this.gameState.showedCards[playerId] || { fa: [], gang: [] };
-        const gangCount = (showedCards.gang || []).length;
-        // 每个杠减少3张手牌需求：1个杠时手牌11张即可（11+3=14，杠本身算1组）
-        const requiredHandSize = 14 - gangCount * 3;
-        if (!hand || hand.length < requiredHandSize) return false;
-        // 将杠牌中的3张（视为刻子）加回手牌，凑到14张供canHu检查
-        const fullHand = [...hand];
-        for (const gangCards of (showedCards.gang || [])) {
-            fullHand.push(gangCards[0], gangCards[1], gangCards[2]);
-        }
-        return canHu(fullHand, this.gameState.wildCard);
+        const gangList = showedCards.gang || [];
+        // 每个杠减少3张手牌需求：1个杠时手牌11张即可（暗杠本身算1组锁定面子）
+        const requiredHandSize = 14 - gangList.length * 3;
+        if (!hand || hand.length !== requiredHandSize) return false;
+        return canHu(hand, this.gameState.wildCard, gangList);
     }
 
     // 一局结束
@@ -1164,8 +1317,8 @@ class GameTable {
         const hand = this.gameState.hands[playerId];
         if (!hand) return false;
 
-        // 癞子是红中或发时，红中不能杠
-        if (wild.type === 'arrow') return false;
+        // 癞子是红中或发时，红中不能杠（癞子是白板时红中可杠）
+        if (wild.type === 'arrow' && (wild.rank === '中' || wild.rank === '发')) return false;
 
         // 癞子是其他牌：统计红中数量，4张可杠
         let zhongCount = 0;
@@ -1224,9 +1377,29 @@ class GameTable {
 
     // 反向摸牌（换發/杠牌用，从牌墙发牌起始点反向取牌）
     drawCardReverse(playerId) {
+        this.gameState.pendingGangDraw = false;
+
         if (this.gameState.deck.length === 0) {
             this.updateWallState();
             return null;
+        }
+
+        // 若牌堆末尾正好是亮牌，必须跳过并永久移除（亮牌不可被摸入）
+        if (!this.gameState.shownCardSkipped &&
+            this.gameState.shownCardIndex >= 0 &&
+            this.gameState.shownCardIndex === this.gameState.deck.length - 1) {
+            debugLog(`反向摸牌跳过亮牌: ${cardName(this.gameState.shownCard)}`);
+            this.gameState.shownCardSkipped = true;
+            this.gameState.deck.pop();
+            this.gameState.shownCardIndex = -1;
+            if (!this.gameState.reverseDrawnCount) this.gameState.reverseDrawnCount = 0;
+            this.gameState.reverseDrawnCount++;
+
+            if (this.gameState.deck.length === 0) {
+                this.updateWallState();
+                this.broadcastDrawAnimation(playerId);
+                return null;
+            }
         }
 
         // 反向取牌：从牌堆末尾取（pop），即发牌起始点前一墩往1方向
@@ -1237,7 +1410,7 @@ class GameTable {
         const reverseIndex = drawOrder ? drawOrder.length - 1 - beforeLen : -1;
         const pos = reverseIndex >= 0 && drawOrder ? drawOrder[reverseIndex] : null;
         const dirNames = { 1: '东', 2: '南', 3: '西', 4: '北' };
-        console.log(`[反向摸牌] 取牌位置: ${pos ? dirNames[pos.dir] + pos.pile + '墩' : '未知'}, 牌堆剩余: ${this.gameState.deck.length}`);
+        debugLog(`[反向摸牌] 取牌位置: ${pos ? dirNames[pos.dir] + pos.pile + '墩' : '未知'}, 牌堆剩余: ${this.gameState.deck.length}`);
 
         const card = this.gameState.deck.pop();
 
@@ -1362,7 +1535,7 @@ class GameTable {
         }
 
         this.gameState.wallState = wallState;
-        console.log(`牌墙状态更新: 正向${forwardDrawn}, 反向${reverseCount}, wallState:`, JSON.stringify(wallState));
+        debugLog(`牌墙状态更新: 正向${forwardDrawn}, 反向${reverseCount}, wallState:`, JSON.stringify(wallState));
     }
 
     // 判断一张牌是否是可换牌（打出时自动换牌而不是弃牌）
@@ -1399,6 +1572,9 @@ class GameTable {
                 const player = this.players.get(playerId);
                 const exchangeName = this.getExchangeCardName();
                 this.broadcastMessage(`${player ? player.name : ''} 打出"${exchangeName}"自动换牌`);
+                if (!result.newCard) {
+                    return 'exchange_empty';
+                }
                 // 换牌后不出牌，当前玩家继续（需要出其他牌）
                 return 'exchange';
             }
@@ -1504,8 +1680,8 @@ class GameTable {
         for (const card of hand) {
             // 万能牌不计入暗杠牌数
             if (this.isWildCard(card)) continue;
-            // 红中：癞子是箭牌时不能杠，不计入暗杠候选
-            if (card.type === 'arrow' && card.rank === '中' && wild && wild.type === 'arrow') continue;
+            // 红中：癞子是红中或发时不能杠，不计入暗杠候选
+            if (card.type === 'arrow' && card.rank === '中' && wild && wild.type === 'arrow' && (wild.rank === '中' || wild.rank === '发')) continue;
             const key = `${card.suit}_${card.rank}`;
             counts[key] = (counts[key] || 0) + 1;
         }
@@ -1548,6 +1724,7 @@ class GameTable {
     // 出牌方向：东→南→西→北（座位1→2→3→4）= 逆时针
     // playerIds按座位号排序，所以 +1 就是逆时针下一个
     nextPlayer() {
+        this.gameState.pendingGangDraw = false;
         this.gameState.currentPlayer = (this.gameState.currentPlayer + 1) % 4;
         // 每回合重置换"发"限制，允许玩家每回合换一次
         const nextPid = this.getCurrentPlayerId();
@@ -1603,19 +1780,32 @@ class GameTable {
         return aiId;
     }
 
-    // 检查并执行AI行动
+    // 检查并执行AI行动（带防重入定时器）
     checkAITurn() {
+        if (this.destroyed) return;
+        if (this.aiCheckTimer) {
+            clearTimeout(this.aiCheckTimer);
+            this.aiCheckTimer = null;
+        }
+
         // 检查骰子阶段
         if (this.gameState.roundPhase === 'dice' && this.diceState.currentRoller) {
-            const roller = this.players.get(this.diceState.currentRoller);
+            const rollerId = this.diceState.currentRoller;
+            const roller = this.players.get(rollerId);
             if (roller && roller.isAI) {
-                // AI延迟500ms后掷骰子
-                setTimeout(() => this.aiRollDice(this.diceState.currentRoller), 500);
+                this.aiCheckTimer = this.scheduleTimeout(() => {
+                    this.aiCheckTimer = null;
+                    this.aiRollDice(rollerId);
+                }, 500);
             } else if (roller && !roller.isAI && (!roller.ws || roller.ws.readyState !== WebSocket.OPEN)) {
                 // 断线真人玩家自动托管
                 console.log(`玩家 ${roller.name} 已断线，自动掷骰子`);
-                setTimeout(() => this.aiRollDice(this.diceState.currentRoller), 1000);
+                this.aiCheckTimer = this.scheduleTimeout(() => {
+                    this.aiCheckTimer = null;
+                    this.aiRollDice(rollerId);
+                }, 1000);
             }
+            return;
         }
 
         // 检查游戏阶段
@@ -1623,53 +1813,61 @@ class GameTable {
             const currentPlayerId = this.getCurrentPlayerId();
             const currentPlayer = this.players.get(currentPlayerId);
             if (currentPlayer) {
+                const isAIOrDisconnected = currentPlayer.isAI || !currentPlayer.ws || currentPlayer.ws.readyState !== WebSocket.OPEN;
+                if (!isAIOrDisconnected) return;
+
                 const hand = this.gameState.hands[currentPlayerId];
                 const handCount = hand ? hand.length : 0;
-                // 庄家首回合已有14张牌，直接出牌；其他情况先摸牌再出牌
-                if (handCount >= 14) {
-                    // 已有14张（庄家首回合），直接出牌
-                    if (currentPlayer.isAI) {
-                        setTimeout(() => this.aiPlayCard(currentPlayerId), 800);
-                    } else if (!currentPlayer.ws || currentPlayer.ws.readyState !== WebSocket.OPEN) {
-                        setTimeout(() => this.aiPlayCard(currentPlayerId), 2000);
-                    }
+                const gangCount = (this.gameState.showedCards[currentPlayerId]?.gang || []).length;
+                const requiredFullHand = 14 - gangCount * 3;
+                const delay = currentPlayer.isAI ? 800 : 2000;
+
+                if (!currentPlayer.isAI) {
+                    console.log(`玩家 ${currentPlayer.name} 已断线，自动托管行动`);
+                }
+
+                // 已有完整手牌（含庄家首回合或补牌后）且无需杠后补牌，直接进入出牌阶段
+                if (!this.gameState.pendingGangDraw && handCount >= requiredFullHand) {
+                    this.aiCheckTimer = this.scheduleTimeout(() => {
+                        this.aiCheckTimer = null;
+                        this.aiPlayCard(currentPlayerId);
+                    }, delay);
                 } else {
-                    if (currentPlayer.isAI) {
-                        setTimeout(() => this.aiDrawCard(currentPlayerId), 800);
-                    } else if (!currentPlayer.ws || currentPlayer.ws.readyState !== WebSocket.OPEN) {
-                        console.log(`玩家 ${currentPlayer.name} 已断线，自动出牌`);
-                        setTimeout(() => this.aiDrawCard(currentPlayerId), 2000);
-                    }
+                    this.aiCheckTimer = this.scheduleTimeout(() => {
+                        this.aiCheckTimer = null;
+                        this.aiDrawCard(currentPlayerId);
+                    }, delay);
                 }
             }
         }
     }
 
-    // AI掷骰子
+    // AI或断线玩家自动掷骰子
     aiRollDice(playerId) {
+        if (this.destroyed || this.gameState.roundPhase !== 'dice') return;
         if (this.diceState.currentRoller !== playerId) return;
 
         const player = this.players.get(playerId);
-        if (!player || !player.isAI) return;
+        // 仅允许AI或已断线的真人玩家自动掷骰子
+        if (!player || (!player.isAI && player.ws && player.ws.readyState === WebSocket.OPEN)) return;
 
-        console.log(`AI ${player.name} 掷骰子`);
-
+        console.log(`${player.isAI ? 'AI' : '断线托管'} ${player.name} 掷骰子`);
+        // rollDice 内部已会调度 checkAITurn()，无需重复调度
         this.rollDice(playerId);
-
-        // 检查第二次掷骰子
-        setTimeout(() => this.checkAITurn(), 300);
     }
 
     // AI摸牌阶段（先摸牌，延迟后再出牌）
     aiDrawCard(playerId) {
+        if (this.destroyed || this.gameState.roundPhase !== 'playing') return;
         const currentPlayerId = this.getCurrentPlayerId();
         if (currentPlayerId !== playerId) return;
 
         const player = this.players.get(playerId);
-        if (!player) return;
+        if (!player || (!player.isAI && player.ws && player.ws.readyState === WebSocket.OPEN)) return;
 
-        // AI回合：先摸牌
-        const drawnCard = this.drawCard(playerId);
+        // 摸牌（杠后补牌走反向摸牌，普通回合走正向摸牌）
+        const isGangDraw = this.gameState.pendingGangDraw;
+        const drawnCard = isGangDraw ? this.drawCardReverse(playerId) : this.drawCard(playerId);
         if (!drawnCard) {
             // 牌堆空，流局
             this.broadcastMessage('牌堆已空，流局！');
@@ -1679,7 +1877,7 @@ class GameTable {
             return;
         }
 
-        console.log(`AI ${player.name} 摸牌: ${drawnCard.rank}${drawnCard.suit || ''}`);
+        debugLog(`AI ${player.name} 摸牌: ${drawnCard.rank}${drawnCard.suit || ''}`);
 
         const hand = this.gameState.hands[playerId];
         if (!hand || hand.length === 0) return;
@@ -1688,8 +1886,7 @@ class GameTable {
         if (this.checkPlayerCanHu(playerId)) {
             console.log(`AI ${player.name} 检测到可以胡牌！`);
             if (this.checkAndHu(playerId)) {
-                this.broadcastGameState();
-                return; // 胡牌成功，结束回合
+                return; // checkAndHu 已广播结果与状态
             }
         }
 
@@ -1697,13 +1894,13 @@ class GameTable {
         const gangable = this.canGang(playerId);
         if (gangable.length > 0) {
             const gangTarget = gangable[0];
-            const gangCard = hand.find(c => c.suit === gangTarget.suit && c.rank === gangTarget.rank);
+            const gangCard = hand.find(c => c.suit === gangTarget.suit && String(c.rank) === String(gangTarget.rank));
             if (gangCard && Math.random() > 0.3) {
                 const result = this.doGang(playerId, gangCard.id);
                 if (result) {
                     console.log(`AI ${player.name} 暗杠: ${gangTarget.rank}${gangTarget.suit}`);
                     this.broadcastMessage(`AI ${player.name} 暗杠！`);
-                    // 暗杠后从牌墙反方向摸一张牌补回来（规则：从牌墙发牌起始点开始反向摸牌）
+                    // 暗杠后从牌墙反方向摸一张牌补回来（drawCardReverse 会自动清除 pendingGangDraw）
                     const bonusCard = this.drawCardReverse(playerId);
                     if (!bonusCard) {
                         this.broadcastMessage('牌堆已空，流局！');
@@ -1717,7 +1914,6 @@ class GameTable {
                         console.log(`AI ${player.name} 杠上开花！`);
                         this.broadcastMessage(`AI ${player.name} 杠上开花！`);
                         if (this.checkAndHu(playerId)) {
-                            this.broadcastGameState();
                             return;
                         }
                     }
@@ -1728,30 +1924,46 @@ class GameTable {
         this.broadcastGameState();
 
         // 延迟1秒后出牌
-        setTimeout(() => this.aiPlayCard(playerId), 1000);
+        this.scheduleTimeout(() => this.aiPlayCard(playerId), 1000);
     }
 
     // AI出牌阶段
     aiPlayCard(playerId) {
+        if (this.destroyed || this.gameState.roundPhase !== 'playing') return;
         const currentPlayerId = this.getCurrentPlayerId();
         if (currentPlayerId !== playerId) return;
 
         const player = this.players.get(playerId);
-        if (!player) return;
+        if (!player || (!player.isAI && player.ws && player.ws.readyState === WebSocket.OPEN)) return;
 
         const hand = this.gameState.hands[playerId];
         if (!hand || hand.length === 0) return;
+
+        // 先检查是否已可胡牌（覆盖庄家天胡及换发补牌后胡牌）
+        if (this.checkPlayerCanHu(playerId)) {
+            console.log(`AI ${player.name} 检测到可以胡牌！`);
+            if (this.checkAndHu(playerId)) {
+                return;
+            }
+        }
 
         // AI策略：先检查是否可以换牌（发/中），优先换
         if (this.hasFa(playerId)) {
             const faResult = this.changeFa(playerId);
             if (faResult) {
                 const exchangeName = this.getExchangeCardName();
-                console.log(`AI ${player.name} 自动换"${exchangeName}"`);
+                debugLog(`AI ${player.name} 自动换"${exchangeName}"`);
                 this.broadcastMessage(`AI ${player.name} 打出"${exchangeName}"自动换牌`);
+                if (!faResult.newCard) {
+                    this.broadcastMessage('牌堆已空，流局！');
+                    this.endRound(null);
+                    this.broadcastRoundEnd(null, null, 0);
+                    this.broadcastGameState();
+                    return;
+                }
                 this.broadcastGameState();
-                // 换牌后继续出牌
-                setTimeout(() => this.aiPlayCard(playerId), 500);
+                // 换牌后继续检查胡牌/出牌
+                this.scheduleTimeout(() => this.aiPlayCard(playerId), 500);
                 return;
             }
         }
@@ -1761,12 +1973,12 @@ class GameTable {
         const cardScores = hand.map(card => {
             let score = 0;
             // 万能牌（癞子）绝不出
-            if (wild && card.suit === wild.suit && card.rank === wild.rank) {
+            if (wild && card.suit === wild.suit && String(card.rank) === String(wild.rank) && card.type === wild.type) {
                 score -= 200;
             }
-            // 红中可替代万能牌，绝不出
+            // 红中可替代万能牌，尽量不出
             if (card.type === 'arrow' && card.rank === '中') {
-                score -= 200;
+                score -= 100;
             }
             // 可换牌（发/中）绝不出（应通过换牌机制处理）
             if (this.isExchangeCard(card)) {
@@ -1781,17 +1993,30 @@ class GameTable {
             return { card, score };
         });
 
-        // 按分数排序，选最高的
+        // 按分数排序，优先选非万能牌中分数最高的
         cardScores.sort((a, b) => b.score - a.score);
-        const selectedCard = cardScores[0].card;
+        const playable = cardScores.find(item => !this.isWildCard(item.card));
+        if (!playable) {
+            // 极端情况：手牌全是万能牌（通常已满足胡牌条件，若仍无法出牌则跳过防卡死）
+            this.nextPlayer();
+            this.broadcastGameState();
+            this.checkAITurn();
+            return;
+        }
+        const selectedCard = playable.card;
 
-        console.log(`AI ${player.name} 出牌: ${selectedCard.rank}${selectedCard.suit || ''}`);
+        debugLog(`AI ${player.name} 出牌: ${selectedCard.rank}${selectedCard.suit || ''}`);
 
         const result = this.playCard(playerId, selectedCard.id);
-        if (result === 'exchange') {
+        if (result === 'exchange_empty') {
+            this.broadcastMessage('牌堆已空，流局！');
+            this.endRound(null);
+            this.broadcastRoundEnd(null, null, 0);
+            this.broadcastGameState();
+        } else if (result === 'exchange') {
             // 换牌成功，继续出牌
             this.broadcastGameState();
-            setTimeout(() => this.aiPlayCard(playerId), 500);
+            this.scheduleTimeout(() => this.aiPlayCard(playerId), 500);
         } else if (result) {
             this.broadcastGameState();
             // 检查下一个是否也是AI
@@ -1822,6 +2047,7 @@ class GameTable {
         const message = JSON.stringify({
             type: 'playerList',
             players,
+            hostId: this.hostId,
             tableNumber: this.tableNumber,
             started: this.gameState.started,
             roundPhase: this.gameState.roundPhase
@@ -1854,6 +2080,7 @@ class GameTable {
         ws.send(JSON.stringify({
             type: 'playerList',
             players,
+            hostId: this.hostId,
             tableNumber: this.tableNumber,
             started: this.gameState.started,
             roundPhase: this.gameState.roundPhase
@@ -1862,16 +2089,13 @@ class GameTable {
 
     // 广播游戏状态
     broadcastGameState() {
-        const playerIds = this.getSortedPlayerIds();
-
-        // 调试：打印万能牌信息
-        console.log(`广播游戏状态，万能牌: ${JSON.stringify(this.gameState.wildCard)}`);
+        debugLog(`广播游戏状态，万能牌: ${JSON.stringify(this.gameState.wildCard)}`);
 
         for (const [playerId, player] of this.players) {
             if (!player.ws || player.ws.readyState !== WebSocket.OPEN) continue;
 
             const state = this.getPlayerGameState(playerId);
-            console.log(`发送游戏状态给 ${player.name}: 手牌数量=${state.myHand.length}, 万能牌: ${JSON.stringify(state.wildCard)}`);
+            debugLog(`发送游戏状态给 ${player.name}: 手牌数量=${state.myHand.length}, 万能牌: ${JSON.stringify(state.wildCard)}`);
             player.ws.send(JSON.stringify({
                 type: 'gameState',
                 data: state
@@ -1894,19 +2118,35 @@ class GameTable {
     getPlayerGameState(playerId) {
         const playerIds = this.getSortedPlayerIds();
         const myIndex = playerIds.indexOf(playerId);
+        const isEnded = this.gameState.roundPhase === 'ended';
 
-        // 构建各玩家信息
+        // 构建各玩家信息（游戏进行中对其他玩家隐藏弃牌牌面与暗杠牌面，防止信息泄露）
         const playerInfo = {};
         for (let i = 0; i < playerIds.length; i++) {
             const pid = playerIds[i];
             const p = this.players.get(pid);
+            const rawShowed = this.gameState.showedCards[pid] || { fa: [], gang: [] };
+            const rawDiscarded = this.gameState.discardedCards[pid] || [];
+            const isSelf = pid === playerId;
+
+            const safeShowed = (isSelf || isEnded)
+                ? rawShowed
+                : {
+                    fa: rawShowed.fa || [],
+                    gang: (rawShowed.gang || []).map(g => g.map(() => ({ hidden: true })))
+                };
+            const safeDiscarded = (isSelf || isEnded)
+                ? rawDiscarded
+                : rawDiscarded.map(() => ({ hidden: true }));
+
             playerInfo[pid] = {
                 name: p?.name || '',
                 seatNum: p?.seatNum || (i + 1),
                 handCount: this.gameState.hands[pid]?.length || 0,
-                showedCards: this.gameState.showedCards[pid] || { fa: [], gang: [] },
-                discardedCards: this.gameState.discardedCards[pid] || [],
-                discardedCount: this.gameState.discardedCards[pid]?.length || 0
+                showedCards: safeShowed,
+                discardedCards: safeDiscarded,
+                discardedCount: rawDiscarded.length,
+                ...(isEnded ? { hand: this.gameState.hands[pid] || [] } : {})
             };
         }
 
@@ -1944,10 +2184,13 @@ class GameTable {
             wallState: this.gameState.wallState || { 1: 17, 2: 17, 3: 17, 4: 17 },
             roundPhase: this.gameState.roundPhase,
             currentRound: this.currentRound,
-            canChangeFa: this.hasFa(playerId) && this.getCurrentPlayerId() === playerId,
-            canGang: this.canGang(playerId).length > 0 && this.getCurrentPlayerId() === playerId,
-            canHu: this.checkPlayerCanHu(playerId) && this.getCurrentPlayerId() === playerId,
-            pendingGangDraw: this.gameState.pendingGangDraw && this.getCurrentPlayerId() === playerId
+            canChangeFa: this.hasFa(playerId) && this.getCurrentPlayerId() === playerId && this.gameState.roundPhase === 'playing',
+            canGang: this.canGang(playerId).length > 0 && this.getCurrentPlayerId() === playerId && this.gameState.roundPhase === 'playing',
+            canHu: this.checkPlayerCanHu(playerId) && this.getCurrentPlayerId() === playerId && this.gameState.roundPhase === 'playing',
+            pendingGangDraw: this.gameState.pendingGangDraw && this.getCurrentPlayerId() === playerId,
+            canDraw: this.getCurrentPlayerId() === playerId &&
+                this.gameState.roundPhase === 'playing' &&
+                (this.gameState.pendingGangDraw || myHand.length === (13 - (this.gameState.showedCards[playerId]?.gang || []).length * 3))
         };
     }
 
@@ -1980,137 +2223,213 @@ class GameTable {
 }
 
 // ==================== WebSocket连接处理 ====================
+function destroyAndDeleteTable(tableId) {
+    const table = tables.get(tableId);
+    if (table) {
+        table.destroy();
+        tables.delete(tableId);
+    }
+}
+
 wss.on('connection', (ws) => {
     let playerId = null;
     let playerName = null;
+    let reconnectToken = null;
     let currentTableId = null;
 
-    console.log('新客户端连接');
+    debugLog('新客户端连接');
 
     ws.on('message', (data) => {
         try {
             const msg = JSON.parse(data);
+            if (!msg || typeof msg !== 'object') return;
 
             switch (msg.type) {
-                case 'login':
-                    playerId = `player_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-                    playerName = msg.name || '玩家';
+                case 'ping':
+                    ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+                    break;
 
-                    // 添加到已登录客户端集合
-                    loggedInClients.add(ws);
+                case 'login': {
+                    const rawName = typeof msg.name === 'string' ? msg.name.trim() : '';
+                    playerName = (rawName || '玩家').slice(0, 20);
+                    const clientToken = typeof msg.reconnectToken === 'string' ? msg.reconnectToken : null;
 
-                    ws.send(JSON.stringify({
-                        type: 'loginSuccess',
-                        playerId,
-                        playerName
-                    }));
-
-                    // 检查是否有同名的断线玩家，自动重连
+                    // 优先校验 reconnectToken 重连断线玩家（防止仅凭昵称冒领会话）
                     let reconnected = false;
-                    console.log(`[重连检查] 玩家: ${playerName}, 当前牌桌数: ${tables.size}`);
-                    for (const [tid, table] of tables) {
-                        for (const [pid, player] of table.players) {
-                            console.log(`[重连检查] 牌桌${tid} 玩家: ${player.name}, ws=${player.ws ? '有' : 'null'}, isAI=${player.isAI}`);
-                            if (player.name === playerName && player.ws === null && !player.isAI) {
-                                // 找到同名断线玩家，重连
-                                player.ws = ws;
-                                playerId = pid;
-                                currentTableId = tid;
-                                reconnected = true;
-                                console.log(`${playerName} 重连到牌桌 ${tid}`);
-                                // 重新发送登录成功（更新playerId）
-                                ws.send(JSON.stringify({
-                                    type: 'loginSuccess',
-                                    playerId: pid,
-                                    playerName
-                                }));
-                                // 直接发送玩家列表（让客户端进入游戏界面）
-                                table.sendPlayerList(ws);
-                                // 如果游戏进行中，发送当前游戏状态
-                                if (table.gameState.started) {
-                                    table.sendGameStateToPlayer(pid);
+                    if (clientToken) {
+                        for (const [tid, table] of tables) {
+                            for (const [pid, player] of table.players) {
+                                if (player.reconnectToken === clientToken && player.ws === null && !player.isAI) {
+                                    player.ws = ws;
+                                    playerId = pid;
+                                    playerName = player.name;
+                                    reconnectToken = player.reconnectToken;
+                                    currentTableId = tid;
+                                    reconnected = true;
+                                    if (table.disconnectCleanupTimer) {
+                                        clearTimeout(table.disconnectCleanupTimer);
+                                        table.disconnectCleanupTimer = null;
+                                    }
+                                    console.log(`${playerName} 通过令牌重连到牌桌 ${tid}`);
+                                    ws.send(JSON.stringify({
+                                        type: 'loginSuccess',
+                                        playerId: pid,
+                                        playerName,
+                                        reconnectToken
+                                    }));
+                                    table.sendPlayerList(ws);
+                                    if (table.gameState.started) {
+                                        table.sendGameStateToPlayer(pid);
+                                    }
+                                    if (table.gameState.roundPhase === 'dice' && table.diceState) {
+                                        player.ws.send(JSON.stringify({
+                                            type: 'diceState',
+                                            data: {
+                                                firstRoll: table.diceState.firstRoll,
+                                                secondRoll: table.diceState.secondRoll,
+                                                currentRoller: table.diceState.currentRoller,
+                                                rollPhase: table.diceState.rollPhase,
+                                                roundPhase: table.gameState.roundPhase,
+                                                shownCard: table.gameState.shownCard || null,
+                                                wildCard: table.gameState.wildCard || null,
+                                                drawInfo: table.gameState.drawInfo || null
+                                            }
+                                        }));
+                                    }
+                                    break;
                                 }
-                                // 如果在骰子阶段，补发骰子状态
-                                if (table.gameState.roundPhase === 'dice' && table.diceState) {
-                                    const diceMsg = JSON.stringify({
-                                        type: 'diceState',
-                                        data: {
-                                            firstRoll: table.diceState.firstRoll,
-                                            secondRoll: table.diceState.secondRoll,
-                                            currentRoller: table.diceState.currentRoller,
-                                            rollPhase: table.diceState.rollPhase,
-                                            roundPhase: table.gameState.roundPhase,
-                                            shownCard: table.gameState.shownCard || null,
-                                            wildCard: table.gameState.wildCard || null,
-                                            drawInfo: table.gameState.drawInfo || null
-                                        }
-                                    });
-                                    player.ws.send(diceMsg);
-                                }
-                                break;
                             }
+                            if (reconnected) break;
                         }
-                        if (reconnected) break;
                     }
 
                     if (!reconnected) {
-                        // 发送牌桌列表
+                        playerId = `player_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+                        reconnectToken = crypto.randomBytes(16).toString('hex');
+                        ws.send(JSON.stringify({
+                            type: 'loginSuccess',
+                            playerId,
+                            playerName,
+                            reconnectToken
+                        }));
                         sendTableList(ws);
                     }
                     break;
+                }
 
                 case 'getTableList':
                     sendTableList(ws);
                     break;
 
                 case 'createTable':
-                    // 优先加入已有的未满桌，而不是无条件创建新桌
-                    const existingTable = Array.from(tables.values()).find(t =>
-                        !t.gameState.started && t.players.size < t.maxPlayers
-                    );
-                    let targetTable;
-                    if (existingTable) {
-                        targetTable = existingTable;
-                        console.log(`[createTable] 找到已有空桌 ${existingTable.id} (桌号${existingTable.tableNumber})，加入该桌`);
-                        if (joinTable(ws, playerId, playerName, existingTable.id, msg.seatNum)) {
-                            currentTableId = existingTable.id;
-                        }
-                        targetTable.broadcastPlayerList();
-                        broadcastTableList();
-                    } else {
-                        const newTable = createTable();
-                        if (joinTable(ws, playerId, playerName, newTable.id, msg.seatNum)) {
-                            currentTableId = newTable.id;
-                        }
-                        newTable.broadcastPlayerList();
+                    // 不允许用户手动建房，由服务端在已有桌子人满或开局后自动创建新桌
+                    ws.send(JSON.stringify({ type: 'error', message: '暂不支持手动建房，当前桌满后将自动开启新房' }));
+                    break;
+
+                case 'joinTable':
+                    if (!playerId) {
+                        ws.send(JSON.stringify({ type: 'error', message: '请先登录' }));
+                        break;
+                    }
+                    if (currentTableId && tables.has(currentTableId)) {
+                        ws.send(JSON.stringify({ type: 'error', message: '您已在牌桌中' }));
+                        break;
+                    }
+                    if (joinTable(ws, playerId, playerName, msg.tableId, msg.seatNum, reconnectToken)) {
+                        currentTableId = msg.tableId;
+                        debugLog(`[joinTable] ${playerName} 加入 ${msg.tableId}`);
+                        // 若该桌已坐满4人，自动创建下一间空房
+                        ensureEmptyTable();
                         broadcastTableList();
                     }
                     break;
 
-                case 'joinTable':
-                    if (joinTable(ws, playerId, playerName, msg.tableId, msg.seatNum)) {
-                        currentTableId = msg.tableId;
-                        // 广播牌桌列表更新给所有人
-                        console.log(`[DEBUG joinTable] ${playerName} 加入 ${msg.tableId}，广播 tableList`);
+                case 'leaveTable':
+                    if (currentTableId && playerId) {
+                        const table = tables.get(currentTableId);
+                        const leavingTableId = currentTableId;
+                        currentTableId = null;
+                        playerToTable.delete(playerId);
+                        if (table) {
+                            if (!table.gameState.started) {
+                                table.removePlayer(playerId);
+                                if (table.isAllPlayersDisconnected()) {
+                                    destroyAndDeleteTable(leavingTableId);
+                                } else {
+                                    table.broadcastPlayerList();
+                                }
+                                ensureEmptyTable();
+                            } else {
+                                // 游戏已开始，标记离席并触发托管
+                                const player = table.players.get(playerId);
+                                if (player) {
+                                    player.ws = null;
+                                    player.ready = false;
+                                }
+                                if (table.isAllPlayersDisconnected()) {
+                                    destroyAndDeleteTable(leavingTableId);
+                                    ensureEmptyTable();
+                                } else {
+                                    table.broadcastPlayerList();
+                                    table.checkAITurn();
+                                }
+                            }
+                        }
                         broadcastTableList();
-                    } else {
-                        console.log(`[DEBUG joinTable] ${playerName} 加入失败: ${msg.tableId}`);
                     }
                     break;
 
                 case 'ready':
-                    if (currentTableId) {
+                    if (currentTableId && playerId) {
                         const table = tables.get(currentTableId);
-                        if (table) {
-                            table.setPlayerReady(playerId, msg.ready);
+                        if (table && (table.gameState.roundPhase === 'waiting' || table.gameState.roundPhase === 'ended')) {
+                            table.setPlayerReady(playerId, !!msg.ready);
+                        }
+                    }
+                    break;
+
+                case 'addAI':
+                    if (currentTableId && playerId) {
+                        const table = tables.get(currentTableId);
+                        if (table && !table.gameState.started) {
+                            if (table.hostId !== playerId) {
+                                ws.send(JSON.stringify({ type: 'error', message: '只有房主可以添加AI' }));
+                                break;
+                            }
+                            if (table.players.size >= table.maxPlayers) {
+                                ws.send(JSON.stringify({ type: 'error', message: '当前牌桌已满4人' }));
+                                break;
+                            }
+                            table.addAIPlayer();
+                            table.broadcastPlayerList();
+                            ensureEmptyTable();
+                            broadcastTableList();
+                            table.checkStartGame();
+                        }
+                    }
+                    break;
+
+                case 'removeAI':
+                    if (currentTableId && playerId) {
+                        const table = tables.get(currentTableId);
+                        if (table && !table.gameState.started) {
+                            if (table.hostId !== playerId) {
+                                ws.send(JSON.stringify({ type: 'error', message: '只有房主可以移除AI' }));
+                                break;
+                            }
+                            if (table.removeOneAI()) {
+                                table.broadcastPlayerList();
+                                ensureEmptyTable();
+                                broadcastTableList();
+                            }
                         }
                     }
                     break;
 
                 case 'diceRoll':
-                    if (currentTableId) {
+                    if (currentTableId && playerId) {
                         const table = tables.get(currentTableId);
-                        if (table && table.diceState.currentRoller === playerId) {
+                        if (table && table.gameState.roundPhase === 'dice' && table.diceState.currentRoller === playerId) {
                             const result = table.rollDice(playerId);
                             if (!result.success) {
                                 ws.send(JSON.stringify({ type: 'error', message: result.message }));
@@ -2120,11 +2439,23 @@ wss.on('connection', (ws) => {
                     break;
 
                 case 'play':
-                    if (currentTableId) {
+                    if (currentTableId && playerId) {
                         const table = tables.get(currentTableId);
-                        if (table && table.getCurrentPlayerId() === playerId) {
+                        if (table && table.gameState.roundPhase === 'playing' &&
+                            table.getCurrentPlayerId() === playerId && !table.gameState.pendingGangDraw) {
+                            const hand = table.gameState.hands[playerId] || [];
+                            const gangCount = (table.gameState.showedCards[playerId]?.gang || []).length;
+                            if (hand.length !== 14 - gangCount * 3) {
+                                ws.send(JSON.stringify({ type: 'error', message: '请先摸牌后再出牌' }));
+                                break;
+                            }
                             const result = table.playCard(playerId, msg.cardId);
-                            if (result === 'exchange') {
+                            if (result === 'exchange_empty') {
+                                table.broadcastMessage('牌堆已空，流局！');
+                                table.endRound(null);
+                                table.broadcastRoundEnd(null, null, 0);
+                                table.broadcastGameState();
+                            } else if (result === 'exchange') {
                                 // 换牌成功，当前玩家继续出牌（不出其他牌就不轮转）
                                 table.broadcastGameState();
                             } else if (result) {
@@ -2137,12 +2468,19 @@ wss.on('connection', (ws) => {
                     break;
 
                 case 'changeFa':
-                    if (currentTableId) {
+                    if (currentTableId && playerId) {
                         const table = tables.get(currentTableId);
-                        if (table && table.getCurrentPlayerId() === playerId) {
+                        if (table && table.gameState.roundPhase === 'playing' &&
+                            table.getCurrentPlayerId() === playerId && !table.gameState.pendingGangDraw) {
                             const result = table.changeFa(playerId);
                             if (result) {
-                                table.broadcastMessage(`${playerName} 换了一张"發"`);
+                                const exchangeName = table.getExchangeCardName();
+                                table.broadcastMessage(`${playerName} 换了一张"${exchangeName}"`);
+                                if (!result.newCard) {
+                                    table.broadcastMessage('牌堆已空，流局！');
+                                    table.endRound(null);
+                                    table.broadcastRoundEnd(null, null, 0);
+                                }
                                 table.broadcastGameState();
                             }
                         }
@@ -2150,9 +2488,15 @@ wss.on('connection', (ws) => {
                     break;
 
                 case 'gang':
-                    if (currentTableId) {
+                    if (currentTableId && playerId) {
                         const table = tables.get(currentTableId);
-                        if (table && table.getCurrentPlayerId() === playerId) {
+                        if (table && table.gameState.roundPhase === 'playing' &&
+                            table.getCurrentPlayerId() === playerId && !table.gameState.pendingGangDraw) {
+                            const hand = table.gameState.hands[playerId] || [];
+                            const gangCount = (table.gameState.showedCards[playerId]?.gang || []).length;
+                            if (hand.length !== 14 - gangCount * 3) {
+                                break;
+                            }
                             const result = table.doGang(playerId, msg.cardId);
                             if (result) {
                                 table.broadcastMessage(`${playerName} 暗杠！`);
@@ -2163,32 +2507,42 @@ wss.on('connection', (ws) => {
                     break;
 
                 case 'draw':
-                    if (currentTableId) {
+                    if (currentTableId && playerId) {
                         const table = tables.get(currentTableId);
-                        if (table && table.getCurrentPlayerId() === playerId) {
+                        if (table && table.gameState.roundPhase === 'playing' && table.getCurrentPlayerId() === playerId) {
+                            const hand = table.gameState.hands[playerId] || [];
+                            const gangCount = (table.gameState.showedCards[playerId]?.gang || []).length;
                             const isGangDraw = table.gameState.pendingGangDraw;
-                            if (isGangDraw) table.gameState.pendingGangDraw = false;
+                            // 严格校验手牌数，防止非法重复摸牌
+                            const expectedBeforeDraw = isGangDraw ? (13 - gangCount * 3) : (13 - gangCount * 3);
+                            if (!isGangDraw && hand.length !== expectedBeforeDraw) {
+                                break;
+                            }
+                            if (isGangDraw && hand.length !== expectedBeforeDraw) {
+                                table.gameState.pendingGangDraw = false;
+                                break;
+                            }
                             // 暗杠补牌使用反向摸牌，普通摸牌使用正向摸牌
                             const card = isGangDraw ? table.drawCardReverse(playerId) : table.drawCard(playerId);
                             if (card) {
                                 table.broadcastGameState();
                             } else {
                                 // 流局处理
+                                table.broadcastMessage('牌堆已空，流局！');
                                 table.endRound(null);
                                 table.broadcastRoundEnd(null, null, 0);
+                                table.broadcastGameState();
                             }
                         }
                     }
                     break;
 
                 case 'hu':
-                    if (currentTableId) {
+                    if (currentTableId && playerId) {
                         const table = tables.get(currentTableId);
                         if (table && table.gameState.roundPhase === 'playing') {
                             const result = table.checkAndHu(playerId);
-                            if (result) {
-                                // 胡牌成功
-                            } else {
+                            if (!result) {
                                 ws.send(JSON.stringify({ type: 'error', message: '当前不能胡牌' }));
                             }
                         }
@@ -2196,10 +2550,13 @@ wss.on('connection', (ws) => {
                     break;
 
                 case 'chat':
-                    if (currentTableId) {
-                        const table = tables.get(currentTableId);
-                        if (table) {
-                            table.broadcastMessage(`${playerName}: ${msg.text}`);
+                    if (currentTableId && playerId && typeof msg.text === 'string') {
+                        const text = msg.text.trim().slice(0, 200);
+                        if (text) {
+                            const table = tables.get(currentTableId);
+                            if (table) {
+                                table.broadcastMessage(`${playerName}: ${text}`);
+                            }
                         }
                     }
                     break;
@@ -2210,57 +2567,61 @@ wss.on('connection', (ws) => {
     });
 
     ws.on('close', () => {
-        console.log('客户端断开:', playerName);
-
-        // 从已登录客户端集合中移除
-        loggedInClients.delete(ws);
+        debugLog('客户端断开:', playerName);
 
         if (currentTableId && playerId) {
-            const table = tables.get(currentTableId);
+            const tableIdAtClose = currentTableId;
+            const table = tables.get(tableIdAtClose);
             if (table) {
                 // 标记玩家断开
                 const player = table.players.get(playerId);
-                if (player) {
+                if (player && player.ws === ws) {
                     player.ws = null;
                     player.ready = false;
                 }
 
                 // 如果断线的是当前出牌/掷骰子的玩家，自动托管
                 if (table.gameState.roundPhase === 'playing' || table.gameState.roundPhase === 'dice') {
-                    setTimeout(() => table.checkAITurn(), 1000);
+                    table.scheduleTimeout(() => table.checkAITurn(), 1000);
                 }
 
-                // 如果游戏未开始，直接移除玩家
+                // 如果游戏未开始，等待5秒让客户端有机会重连
                 if (!table.gameState.started) {
-                    // 等待5秒让客户端有机会重连
-                    setTimeout(() => {
+                    table.scheduleTimeout(() => {
                         const stillDisconnected = table.players.get(playerId);
                         if (stillDisconnected && stillDisconnected.ws === null) {
                             table.removePlayer(playerId);
-                            // 检查是否所有玩家都已断开连接，如果是则删除房间
+                            playerToTable.delete(playerId);
                             if (table.isAllPlayersDisconnected()) {
-                                tables.delete(currentTableId);
-                                console.log(`牌桌 ${currentTableId} 所有人已离开，自动解散`);
+                                destroyAndDeleteTable(tableIdAtClose);
+                                console.log(`牌桌 ${tableIdAtClose} 所有人已离开，自动解散`);
                                 ensureEmptyTable();
+                            } else {
+                                table.broadcastPlayerList();
                             }
                             broadcastTableList();
                         }
                     }, 5000);
-                    return; // 延迟后才会移除
+                    return;
                 }
 
-                // 游戏已开始，检查是否所有玩家都已断开连接
+                // 游戏已开始：若所有真人断线，给予30秒宽限期以便刷新页面重连
                 if (table.isAllPlayersDisconnected()) {
-                    tables.delete(currentTableId);
-                    console.log(`牌桌 ${currentTableId} 所有人已离开，自动解散`);
-                    ensureEmptyTable();
+                    if (table.disconnectCleanupTimer) clearTimeout(table.disconnectCleanupTimer);
+                    table.disconnectCleanupTimer = setTimeout(() => {
+                        table.disconnectCleanupTimer = null;
+                        if (tables.get(tableIdAtClose) === table && table.isAllPlayersDisconnected()) {
+                            destroyAndDeleteTable(tableIdAtClose);
+                            console.log(`牌桌 ${tableIdAtClose} 所有真人超时未重连，自动解散`);
+                            ensureEmptyTable();
+                            broadcastTableList();
+                        }
+                    }, 30000);
                 } else {
                     table.broadcastPlayerList();
                 }
             }
             playerToTable.delete(playerId);
-
-            // 广播牌桌列表更新（因为有人离开）
             broadcastTableList();
         }
     });
@@ -2295,14 +2656,33 @@ function broadcastTableList() {
     console.log(`[tableList] 广播给 ${count} 个客户端`);
 }
 
-// 确保至少有一个空桌（只在完全没有桌子时创建初始空桌）
+// 房间自动管理：前桌人满或开局后自动建下一间房，多余的0人空桌自动回收，始终保持恰好1张可加入的未满桌
 function ensureEmptyTable() {
-    const hasEmptyTable = Array.from(tables.values()).some(t =>
+    const openTables = Array.from(tables.values()).filter(t =>
         !t.gameState.started && t.players.size < t.maxPlayers
     );
-    if (!hasEmptyTable && tables.size === 0) {
-        const newTable = createTable();
-        console.log(`[ensureEmptyTable] 首次启动，创建初始空桌: ${newTable.id} (桌号${newTable.tableNumber})`);
+
+    if (openTables.length === 0) {
+        if (tables.size < 20) {
+            const newTable = createTable();
+            console.log(`[房间自动管理] 所有房间已满或已开局，自动创建新桌: ${newTable.id} (桌号${newTable.tableNumber})`);
+        }
+        return;
+    }
+
+    // 若同时存在多张未满桌，回收多余的 0 人空桌（优先保留已有玩家的桌或桌号最小的桌）
+    if (openTables.length > 1) {
+        openTables.sort((a, b) => {
+            if (b.players.size !== a.players.size) return b.players.size - a.players.size;
+            return a.tableNumber - b.tableNumber;
+        });
+        for (let i = 1; i < openTables.length; i++) {
+            const extra = openTables[i];
+            if (extra.players.size === 0) {
+                destroyAndDeleteTable(extra.id);
+                console.log(`[房间自动管理] 回收多余空桌: ${extra.id} (桌号${extra.tableNumber})`);
+            }
+        }
     }
 }
 
@@ -2317,14 +2697,14 @@ function createTable() {
 }
 
 // 加入牌桌
-function joinTable(ws, playerId, playerName, tableId, seatNum) {
+function joinTable(ws, playerId, playerName, tableId, seatNum, reconnectToken) {
     const table = tables.get(tableId);
     if (!table) {
         ws.send(JSON.stringify({ type: 'error', message: '牌桌不存在' }));
         return false;
     }
 
-    if (table.addPlayer(ws, playerId, playerName, seatNum)) {
+    if (table.addPlayer(ws, playerId, playerName, seatNum, reconnectToken)) {
         playerToTable.set(playerId, tableId);
         table.broadcastPlayerList();
         console.log(`${playerName} 加入牌桌 ${tableId}`);
@@ -2353,43 +2733,87 @@ function getLocalIP() {
     return 'localhost';
 }
 
-// 启动服务器
-server.listen(PORT, '0.0.0.0', () => {
-    const localIP = getLocalIP();
-    // 启动时创建初始空桌
-    ensureEmptyTable();
-    console.log('');
-    console.log('Majiang Server Started!');
-    console.log(`Game URL: http://localhost:${PORT}`);
-    console.log(`LAN URL: http://${localIP}:${PORT}`);
-    console.log('');
-});
+// 启动局域网 UDP 主机发现服务（供安卓与鸿蒙客户端自动发现本机主机）
+function startLanDiscovery(localIP) {
+    try {
+        const udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+        const buildBeacon = () => {
+            const humanCount = Array.from(tables.values()).reduce((sum, t) => {
+                return sum + Array.from(t.players.values()).filter(p => !p.isAI && p.ws && p.ws.readyState === WebSocket.OPEN).length;
+            }, 0);
+            return Buffer.from(JSON.stringify({
+                type: 'MAHJONG_HOST_INFO',
+                app: 'tongcheng-majiang',
+                protocolVersion: 2,
+                hostName: HOST_NAME,
+                platform: 'pc',
+                ip: localIP,
+                port: PORT,
+                playerCount: humanCount,
+                tableCount: tables.size
+            }));
+        };
 
-// 定时清理空桌子（每5分钟检查一次）
-setInterval(() => {
-    for (const [tableId, table] of tables) {
-        // 如果桌子没有玩家，或者所有玩家都已断开连接
-        if (table.players.size === 0) {
-            tables.delete(tableId);
-            console.log(`Cleaned up empty table: ${tableId}`);
-        } else {
-            // 检查是否所有玩家都已断开
-            let allDisconnected = true;
-            for (const player of table.players.values()) {
-                if (player.ws && player.ws.readyState === WebSocket.OPEN) {
-                    allDisconnected = false;
-                    break;
+        udp.on('message', (msg, rinfo) => {
+            try {
+                const text = msg.toString('utf8').trim();
+                if (text.includes('DISCOVER_MAHJONG_HOST')) {
+                    const reply = buildBeacon();
+                    udp.send(reply, 0, reply.length, rinfo.port, rinfo.address);
                 }
-            }
-            if (allDisconnected && !table.gameState.started) {
-                tables.delete(tableId);
+            } catch (_) {}
+        });
+
+        udp.on('error', (err) => {
+            debugLog('UDP发现服务异常:', err.message);
+        });
+
+        udp.bind(DISCOVERY_PORT, () => {
+            try { udp.setBroadcast(true); } catch (_) {}
+            console.log(`LAN Discovery UDP listening on port ${DISCOVERY_PORT}`);
+        });
+
+        // 每3秒向局域网广播一次主机存活信标
+        setInterval(() => {
+            try {
+                const beacon = buildBeacon();
+                udp.send(beacon, 0, beacon.length, DISCOVERY_PORT, '255.255.255.255');
+            } catch (_) {}
+        }, 3000);
+    } catch (e) {
+        console.warn('启动UDP局域网发现失败:', e.message);
+    }
+}
+
+// 仅在直接运行时启动服务器和定时清理（便于单元测试安全 require）
+if (require.main === module) {
+    server.listen(PORT, '0.0.0.0', () => {
+        const localIP = getLocalIP();
+        // 启动时创建初始空桌
+        ensureEmptyTable();
+        startLanDiscovery(localIP);
+        console.log('');
+        console.log('Majiang Server Started!');
+        console.log(`Game URL: http://localhost:${PORT}`);
+        console.log(`LAN URL: http://${localIP}:${PORT}`);
+        console.log('');
+    });
+
+    // 定时清理空桌子（每5分钟检查一次）
+    setInterval(() => {
+        for (const [tableId, table] of tables) {
+            if (table.players.size === 0) {
+                destroyAndDeleteTable(tableId);
+                console.log(`Cleaned up empty table: ${tableId}`);
+            } else if (table.isAllPlayersDisconnected() && !table.gameState.started) {
+                destroyAndDeleteTable(tableId);
                 console.log(`Cleaned up disconnected table: ${tableId}`);
             }
         }
-    }
-    // 清理后确保至少有一个空桌
-    ensureEmptyTable();
-}, 300000); // 5分钟
+        // 清理后确保至少有一个空桌
+        ensureEmptyTable();
+    }, 300000); // 5分钟
+}
 
 // ==================== 胡牌判定引擎 ====================
 
@@ -2400,13 +2824,30 @@ setInterval(() => {
  * @param {boolean} includeNewCard - 是否包含刚摸的牌（14张）
  * @returns {boolean} 是否可以胡牌
  */
-function canHu(hand, wildCard) {
+function canHu(hand, wildCard, gangList = []) {
     if (!hand || hand.length === 0) return false;
 
-    // 14张才能胡（13张+1张刚摸的）
-    if (hand.length < 14) return false;
-    // 只检查14张的情况（标准胡牌）
-    const cards = hand.slice(0, 14);
+    const gangCount = Array.isArray(gangList) ? gangList.length : (typeof gangList === 'number' ? gangList : 0);
+    const expectedHandSize = 14 - gangCount * 3;
+    if (expectedHandSize < 2 || hand.length !== expectedHandSize) return false;
+
+    const cards = hand;
+    const setsNeeded = 4 - gangCount;
+
+    // 检查暗杠牌是否全为幺牌（用于含暗杠时的幺牌判定）
+    const gangsAllYao = !Array.isArray(gangList) || gangList.every(g =>
+        Array.isArray(g) && g.length > 0 && isYao(g[0])
+    );
+
+    const checkVariant = (testCards) => {
+        if (gangsAllYao && isYaoPaiHu(testCards, wildCard, expectedHandSize)) return true;
+        if (gangCount === 0) {
+            if (isLangPaiHu(testCards, wildCard)) return true;
+            if (isQiDuiHu(testCards, wildCard)) return true;
+        }
+        if (isNormalHu(testCards, wildCard, setsNeeded)) return true;
+        return false;
+    };
 
     // 统计红中数量
     let zhongCount = 0;
@@ -2417,19 +2858,12 @@ function canHu(hand, wildCard) {
     // 红中当作癞子牌面的那张普通牌使用（无论癞子是什么牌）
     // 规则：红中始终可替代癞子牌面，也可做普通红中使用
     if (zhongCount === 0) {
-        // 无红中，直接检查
-        if (isYaoPaiHu(cards, wildCard)) return true;
-        if (isLangPaiHu(cards, wildCard)) return true;
-        if (isQiDuiHu(cards, wildCard)) return true;
-        if (isNormalHu(cards, wildCard)) return true;
-        return false;
+        return checkVariant(cards);
     }
 
     // 有红中时，枚举每张红中的身份：
     // 0到zhongCount张红中当作癞子牌面的牌（固定替换），其余当作普通红中
     for (let asWild = 0; asWild <= zhongCount; asWild++) {
-        const asNormal = zhongCount - asWild;
-        // 构建虚拟手牌：asWild张红中替换为癞子牌面的牌，asNormal张保留为普通红中
         const virtualCards = [];
         let zhongAdded = 0;
         for (const card of cards) {
@@ -2446,11 +2880,7 @@ function canHu(hand, wildCard) {
             }
         }
 
-        // 直接用各胡牌检查函数（不需要 checkHuWithVirtualCards）
-        if (isYaoPaiHu(virtualCards, wildCard)) return true;
-        if (isLangPaiHu(virtualCards, wildCard)) return true;
-        if (isQiDuiHu(virtualCards, wildCard)) return true;
-        if (isNormalHu(virtualCards, wildCard)) return true;
+        if (checkVariant(virtualCards)) return true;
     }
 
     return false;
@@ -2533,26 +2963,29 @@ function isQiDuiHu(cards, wildCard) {
         singles += count % 2;
     }
 
-    // 七对需要7个对子，万能牌可以凑单张成对
-    return (pairs + Math.min(wildCount, singles) >= 7) && (singles <= wildCount) && ((pairs * 2 + singles + wildCount) === 14);
+    // 七对需要7个对子：万能牌先补齐所有单张，剩余万能牌必须两两自成对
+    return singles <= wildCount &&
+        (wildCount - singles) % 2 === 0 &&
+        (pairs + singles + (wildCount - singles) / 2 === 7) &&
+        (pairs * 2 + singles + wildCount === 14);
 }
 
 /**
  * 检查幺牌胡法
- * 全由幺牌组成（1、9、风牌、箭牌），必须是14张
- * 幺牌胡法不需要符合常规牌型结构，只需14张全是幺牌
+ * 全由幺牌组成（1、9、风牌、箭牌）
+ * 幺牌胡法不需要符合常规牌型结构，只需全部是幺牌
  */
-function isYaoPaiHu(cards, wildCard) {
-    if (cards.length !== 14) return false;
+function isYaoPaiHu(cards, wildCard, expectedLength = 14) {
+    if (cards.length !== expectedLength) return false;
 
-    const { normal, wildCount } = analyzeHand(cards, wildCard);
+    const { normal } = analyzeHand(cards, wildCard);
 
     // 所有非万能牌必须是幺牌
     for (const card of normal) {
         if (!isYao(card)) return false;
     }
 
-    // 幺牌胡法：14张全是幺牌（含万能牌替代）即可胡牌
+    // 幺牌胡法：全部是幺牌（含万能牌替代）即可胡牌
     return true;
 }
 
@@ -2617,11 +3050,13 @@ function isLangPaiHu(cards, wildCard) {
         if (!isLangGroup(ranks)) return false;
     }
 
-    // 枚举癞子分配：每张癞子可分配到数字牌花色或风箭牌
-    // 递归尝试所有可能的分配方式
+    // 枚举癞子分配：每张癞子可分配到数字牌花色（同一花色最多补至3张）或风箭牌空位
     const wildSlots = []; // 可分配的位置
     for (const suit of ['筒', '条', '万']) {
-        if (suitCounts[suit] < 3) wildSlots.push({ type: 'number', suit });
+        const remainingSuitSlots = 3 - suitCounts[suit];
+        for (let s = 0; s < remainingSuitSlots; s++) {
+            wildSlots.push({ type: 'number', suit });
+        }
     }
     const windArrowTypes = ['风_东', '风_南', '风_西', '风_北', '箭_中', '箭_发', '箭_白'];
     for (const wa of windArrowTypes) {
@@ -2704,11 +3139,11 @@ function isLangGroup(ranks) {
 }
 
 /**
- * 检查常规胡法：4组（顺子/刻子/杠）+ 1对将
+ * 检查常规胡法：setsNeeded组（顺子/刻子）+ 1对将
  * 含万能牌替代
  */
-function isNormalHu(cards, wildCard) {
-    if (cards.length !== 14) return false;
+function isNormalHu(cards, wildCard, setsNeeded = 4) {
+    if (cards.length !== setsNeeded * 3 + 2) return false;
 
     const { normal, wildCount } = analyzeHand(cards, wildCard);
     const counts = countCards(normal);
@@ -2722,13 +3157,13 @@ function isNormalHu(cards, wildCard) {
             const newCounts = { ...counts };
             newCounts[key] -= 2;
             if (newCounts[key] === 0) delete newCounts[key];
-            if (canFormSets(newCounts, wildCount, 4)) return true;
+            if (canFormSets(newCounts, wildCount, setsNeeded, new Set())) return true;
         }
     }
 
     // 尝试用万能牌做将（2张万能牌当一对）
     if (wildCount >= 2) {
-        if (canFormSets(counts, wildCount - 2, 4)) return true;
+        if (canFormSets(counts, wildCount - 2, setsNeeded, new Set())) return true;
     }
 
     // 1张万能牌+1张普通牌做将
@@ -2738,7 +3173,7 @@ function isNormalHu(cards, wildCard) {
                 const newCounts = { ...counts };
                 newCounts[key] -= 1;
                 if (newCounts[key] === 0) delete newCounts[key];
-                if (canFormSets(newCounts, wildCount - 1, 4)) return true;
+                if (canFormSets(newCounts, wildCount - 1, setsNeeded, new Set())) return true;
             }
         }
     }
@@ -2746,35 +3181,44 @@ function isNormalHu(cards, wildCard) {
     return false;
 }
 
+function sortCardKeys(keys) {
+    const suitOrder = { '筒': 0, '条': 1, '万': 2, '风': 3, '箭': 4 };
+    return keys.sort((a, b) => {
+        const pa = parseKey(a);
+        const pb = parseKey(b);
+        if (pa && pb) {
+            const sa = suitOrder[pa.suit] ?? 9;
+            const sb = suitOrder[pb.suit] ?? 9;
+            if (sa !== sb) return sa - sb;
+            if (pa.type === 'number' && pb.type === 'number') {
+                return pa.rank - pb.rank;
+            }
+            return String(pa.rank).localeCompare(String(pb.rank));
+        }
+        return a.localeCompare(b);
+    });
+}
+
 /**
- * 递归检查剩余牌是否能组成指定数量的合法组合（顺子/刻子）
+ * 递归检查剩余牌是否能组成指定数量的合法组合（顺子/刻子），带记忆化剪枝
  * @param {Object} counts - 剩余牌计数 { key: count }
  * @param {number} wildCount - 剩余万能牌数量
  * @param {number} setsNeeded - 需要的组合数
+ * @param {Set} failedMemo - 已验证失败的状态集合
  */
-function canFormSets(counts, wildCount, setsNeeded) {
+function canFormSets(counts, wildCount, setsNeeded, failedMemo = new Set()) {
     if (setsNeeded === 0) {
-        // 所有组合已形成，检查是否还有剩余牌
         const remaining = Object.values(counts).reduce((s, c) => s + c, 0);
         return remaining === 0 && wildCount === 0;
     }
 
-    const keys = Object.keys(counts);
+    const keys = sortCardKeys(Object.keys(counts));
     if (keys.length === 0) {
-        // 没有普通牌了，万能牌需要凑成set（3张万能=1个刻子）
-        return wildCount >= setsNeeded * 3;
+        return wildCount === setsNeeded * 3;
     }
 
-    // 对keys排序：数字牌按花色和rank排序，确保低rank先处理（避免8/9无法作为顺子尾部）
-    keys.sort((a, b) => {
-        const pa = parseKey(a);
-        const pb = parseKey(b);
-        if (pa && pb) {
-            if (pa.suit !== pb.suit) return pa.suit.localeCompare(pb.suit);
-            return (pa.rank || 0) - (pb.rank || 0);
-        }
-        return 0;
-    });
+    const memoKey = keys.map(k => `${k}:${counts[k]}`).join(',') + `|${wildCount}|${setsNeeded}`;
+    if (failedMemo.has(memoKey)) return false;
 
     const key = keys[0];
     const count = counts[key];
@@ -2784,7 +3228,7 @@ function canFormSets(counts, wildCount, setsNeeded) {
         const newCounts = { ...counts };
         newCounts[key] -= 3;
         if (newCounts[key] === 0) delete newCounts[key];
-        if (canFormSets(newCounts, wildCount, setsNeeded - 1)) return true;
+        if (canFormSets(newCounts, wildCount, setsNeeded - 1, failedMemo)) return true;
     }
 
     // 尝试用万能牌补刻子（2普通+1万能）
@@ -2792,7 +3236,7 @@ function canFormSets(counts, wildCount, setsNeeded) {
         const newCounts = { ...counts };
         newCounts[key] -= 2;
         if (newCounts[key] === 0) delete newCounts[key];
-        if (canFormSets(newCounts, wildCount - 1, setsNeeded - 1)) return true;
+        if (canFormSets(newCounts, wildCount - 1, setsNeeded - 1, failedMemo)) return true;
     }
 
     // 尝试用万能牌补刻子（1普通+2万能）
@@ -2800,105 +3244,41 @@ function canFormSets(counts, wildCount, setsNeeded) {
         const newCounts = { ...counts };
         newCounts[key] -= 1;
         if (newCounts[key] === 0) delete newCounts[key];
-        if (canFormSets(newCounts, wildCount - 2, setsNeeded - 1)) return true;
+        if (canFormSets(newCounts, wildCount - 2, setsNeeded - 1, failedMemo)) return true;
     }
 
-    // 尝试顺子（需要解析key获取suit和rank）
+    // 尝试顺子（数字牌）
     const parsed = parseKey(key);
     if (parsed && parsed.type === 'number') {
         const suit = parsed.suit;
         const rank = parsed.rank;
 
-        // 辅助函数：尝试从当前牌以指定偏移组成顺子
-        function tryShunzi(offsets, useWild) {
-            // offsets: [0, 1, 2] 表示 rank, rank+1, rank+2 等
-            // useWild: 用癞子补的偏移位置
-            const keys = offsets.map(o => `${suit}_${rank + o}`);
-            const cs = keys.map(k => counts[k] || 0);
-            // 检查非癞子补的位置是否有牌
-            for (let i = 0; i < 3; i++) {
-                if (i !== useWild && cs[i] <= 0) return false;
-            }
-            if (useWild >= 0 && wildCount < 1) return false;
-            return true;
-        }
-
-        function doShunzi(offsets, useWildCount) {
-            const newCounts = { ...counts };
-            let wc = wildCount;
-            for (const o of offsets) {
-                const k = `${suit}_${rank + o}`;
-                if (newCounts[k] && newCounts[k] > 0) {
-                    newCounts[k]--;
-                    if (newCounts[k] === 0) delete newCounts[k];
-                } else {
-                    wc--;
-                }
-            }
-            return canFormSets(newCounts, wc, setsNeeded - 1);
-        }
-
-        // 枚举所有可能的顺子：当前牌在顺子中的位置
-        // 当前牌在位置0: rank, rank+1, rank+2 (需要 rank <= 7)
-        // 当前牌在位置1: rank-1, rank, rank+1 (需要 rank >= 2 && rank <= 8)
-        // 当前牌在位置2: rank-2, rank-1, rank (需要 rank >= 3)
         const shunziConfigs = [];
         if (rank <= 7) shunziConfigs.push([0, 1, 2]);
         if (rank >= 2 && rank <= 8) shunziConfigs.push([-1, 0, 1]);
         if (rank >= 3) shunziConfigs.push([-2, -1, 0]);
 
         for (const offsets of shunziConfigs) {
-            const keys = offsets.map(o => `${suit}_${rank + o}`);
-            const cs = keys.map(k => counts[k] || 0);
-            const missing = cs.filter(c => c <= 0).length;
+            const sKeys = offsets.map(o => `${suit}_${rank + o}`);
+            let missing = 0;
+            for (const k of sKeys) {
+                if (!counts[k] || counts[k] <= 0) missing++;
+            }
 
-            if (missing === 0) {
-                // 三张都有
+            if (missing <= wildCount) {
                 const newCounts = { ...counts };
-                for (const k of keys) {
-                    newCounts[k]--;
-                    if (newCounts[k] === 0) delete newCounts[k];
-                }
-                if (canFormSets(newCounts, wildCount, setsNeeded - 1)) return true;
-            } else if (missing === 1 && wildCount >= 1) {
-                // 缺1张，用1张癞子补
-                const newCounts = { ...counts };
-                let wc = wildCount;
-                for (const k of keys) {
+                for (const k of sKeys) {
                     if (newCounts[k] && newCounts[k] > 0) {
                         newCounts[k]--;
                         if (newCounts[k] === 0) delete newCounts[k];
-                    } else {
-                        wc--;
                     }
                 }
-                if (canFormSets(newCounts, wc, setsNeeded - 1)) return true;
-            } else if (missing === 2 && wildCount >= 2) {
-                // 缺2张，用2张癞子补
-                const newCounts = { ...counts };
-                let wc = wildCount;
-                for (const k of keys) {
-                    if (newCounts[k] && newCounts[k] > 0) {
-                        newCounts[k]--;
-                        if (newCounts[k] === 0) delete newCounts[k];
-                    } else {
-                        wc--;
-                    }
-                }
-                if (canFormSets(newCounts, wc, setsNeeded - 1)) return true;
+                if (canFormSets(newCounts, wildCount - missing, setsNeeded - 1, failedMemo)) return true;
             }
         }
     }
 
-    // 如果当前牌无法组成任何合法组合，尝试用万能牌帮忙
-    // 万能牌3张=1个刻子
-    if (count === 1 && wildCount >= 2) {
-        const newCounts = { ...counts };
-        delete newCounts[key];
-        if (canFormSets(newCounts, wildCount - 2, setsNeeded - 1)) return true;
-    }
-
-    // 无法组成，回溯失败
+    failedMemo.add(memoKey);
     return false;
 }
 
@@ -2939,30 +3319,35 @@ function calculateScore(showedCards) {
  * 将胡牌手牌按牌型分组排序，用于展示
  * 返回分组的二维数组，每组是顺子/刻子/将牌
  */
-function groupHuCards(hand, wildCard) {
-    if (!hand || hand.length < 14) return [hand || []];
-    const cards = hand.slice(0, 14);
+function groupHuCards(hand, wildCard, gangList = []) {
+    const gangCount = Array.isArray(gangList) ? gangList.length : (typeof gangList === 'number' ? gangList : 0);
+    const expectedHandSize = 14 - gangCount * 3;
+    if (!hand || hand.length !== expectedHandSize) return [hand || []];
+    const cards = hand;
+    const setsNeeded = 4 - gangCount;
 
-    // 处理红中替换枚举
-    let bestGroups = null;
     let zhongCount = 0;
     for (const card of cards) {
         if (isZhong(card)) zhongCount++;
     }
 
+    const restoreOriginalCards = (groups) => {
+        const byId = new Map(cards.map(c => [c.id, c]));
+        return groups.map(g => g.map(c => (c._originalId && byId.has(c._originalId)) ? byId.get(c._originalId) : c));
+    };
+
     const tryCards = (testCards) => {
-        // 尝试七对
-        const g = tryGroupQiDui(testCards, wildCard);
-        if (g) return g;
-        // 尝试常规胡分组
-        const g2 = tryGroupNormal(testCards, wildCard);
-        if (g2) return g2;
-        // 幺牌/浪牌：按花色排序展示
-        return sortBySuit(testCards);
+        if (gangCount === 0) {
+            const g = tryGroupQiDui(testCards, wildCard);
+            if (g) return restoreOriginalCards(g);
+        }
+        const g2 = tryGroupNormal(testCards, wildCard, setsNeeded);
+        if (g2) return restoreOriginalCards(g2);
+        return null;
     };
 
     if (zhongCount === 0) {
-        return tryCards(cards);
+        return tryCards(cards) || sortBySuit(cards);
     }
 
     // 枚举红中替换
@@ -2973,7 +3358,7 @@ function groupHuCards(hand, wildCard) {
             if (isZhong(card)) {
                 za++;
                 if (za <= asWild && wildCard) {
-                    virtualCards.push({ ...wildCard, _replacedByZhong: true, _originalId: card.id, _originalRank: '中' });
+                    virtualCards.push({ ...wildCard, id: card.id, _replacedByZhong: true, _originalId: card.id, _originalRank: '中' });
                 } else {
                     virtualCards.push(card);
                 }
@@ -2991,6 +3376,7 @@ function groupHuCards(hand, wildCard) {
  * 尝试七对分组
  */
 function tryGroupQiDui(cards, wildCard) {
+    if (cards.length !== 14) return null;
     const { normal, wildCount } = analyzeHand(cards, wildCard);
     const counts = countCards(normal);
     let pairs = 0, singles = 0;
@@ -2998,37 +3384,50 @@ function tryGroupQiDui(cards, wildCard) {
         pairs += Math.floor(count / 2);
         singles += count % 2;
     }
-    if (wildCount >= singles && pairs + Math.min(wildCount, singles) >= 7 &&
-        (pairs * 2 + singles + wildCount) === 14) {
+    if (singles <= wildCount &&
+        (wildCount - singles) % 2 === 0 &&
+        (pairs + singles + (wildCount - singles) / 2 === 7) &&
+        (pairs * 2 + singles + wildCount === 14)) {
         // 是七对：按对子分组
         const groups = [];
         const used = new Set();
+        const takeByKey = (key, n) => {
+            const picked = [];
+            for (const c of cards) {
+                if (picked.length >= n) break;
+                if (!used.has(c.id) && !isWild(c, wildCard) && cardKey(c) === key) {
+                    used.add(c.id);
+                    picked.push(c);
+                }
+            }
+            return picked;
+        };
+        const takeWild = () => {
+            const w = cards.find(c => !used.has(c.id) && isWild(c, wildCard));
+            if (w) used.add(w.id);
+            return w || null;
+        };
+
         for (const [key, count] of Object.entries(counts)) {
-            const p = parseKey(key);
-            if (!p) continue;
             const pairCount = Math.floor(count / 2);
             for (let i = 0; i < pairCount; i++) {
-                groups.push(cards.filter(c => !used.has(c.id) && cardKey(c) === key).slice(0, 2));
-                cards.filter(c => !used.has(c.id) && cardKey(c) === key).slice(0, 2).forEach(c => used.add(c.id));
+                groups.push(takeByKey(key, 2));
             }
             if (count % 2 === 1) {
-                // 单张配癞子
-                const remaining = cards.filter(c => !used.has(c.id) && cardKey(c) === key);
-                if (remaining.length > 0) {
-                    // 找一张癞子
-                    const wildCard2 = cards.find(c => !used.has(c.id) && isWild(c, wildCard));
-                    if (wildCard2) {
-                        groups.push([remaining[0], wildCard2]);
-                        used.add(remaining[0].id);
-                        used.add(wildCard2.id);
-                    }
+                const one = takeByKey(key, 1);
+                const w = takeWild();
+                if (one.length === 1 && w) {
+                    groups.push([one[0], w]);
                 }
             }
         }
         // 剩余癞子自组对
-        const remainingWilds = cards.filter(c => !used.has(c.id) && isWild(c, wildCard));
-        while (remainingWilds.length >= 2) {
-            groups.push([remainingWilds.shift(), remainingWilds.shift()]);
+        let w1 = takeWild();
+        let w2 = takeWild();
+        while (w1 && w2) {
+            groups.push([w1, w2]);
+            w1 = takeWild();
+            w2 = takeWild();
         }
         return groups.length === 7 ? groups : null;
     }
@@ -3036,12 +3435,45 @@ function tryGroupQiDui(cards, wildCard) {
 }
 
 /**
+ * 将分组计划实体化为真实手牌对象（严格消耗不重复）
+ */
+function materializeHuPlan(cards, wildCard, planGroups) {
+    const used = new Set();
+    const takeNormal = (key) => {
+        const c = cards.find(card => !used.has(card.id) && !isWild(card, wildCard) && cardKey(card) === key);
+        if (c) used.add(c.id);
+        return c || null;
+    };
+    const takeWild = () => {
+        const w = cards.find(card => !used.has(card.id) && isWild(card, wildCard));
+        if (w) used.add(w.id);
+        return w || null;
+    };
+
+    const groups = [];
+    for (const spec of planGroups) {
+        const g = [];
+        for (const key of spec.keys) {
+            const c = takeNormal(key);
+            if (c) g.push(c);
+        }
+        for (let i = 0; i < (spec.wildUsed || 0); i++) {
+            const w = takeWild();
+            if (w) g.push(w);
+        }
+        groups.push(g);
+    }
+    return groups;
+}
+
+/**
  * 尝试常规胡分组（面子+将牌）
  */
-function tryGroupNormal(cards, wildCard) {
+function tryGroupNormal(cards, wildCard, setsNeeded = 4) {
+    if (cards.length !== setsNeeded * 3 + 2) return null;
     const { normal, wildCount } = analyzeHand(cards, wildCard);
     const counts = countCards(normal);
-    const allKeys = Object.keys(counts);
+    const allKeys = sortCardKeys(Object.keys(counts));
 
     // 尝试用非万能牌做将
     for (const key of allKeys) {
@@ -3049,19 +3481,17 @@ function tryGroupNormal(cards, wildCard) {
             const newCounts = { ...counts };
             newCounts[key] -= 2;
             if (newCounts[key] === 0) delete newCounts[key];
-            const sets = tryFormSetsDetailed(newCounts, wildCount, 4);
-            if (sets) {
-                const jiang = getCardsByKey(cards, key, 2, wildCard);
-                return [...sets, jiang];
+            const plan = tryFormSetsPlan(newCounts, wildCount, setsNeeded, new Set());
+            if (plan) {
+                return materializeHuPlan(cards, wildCard, [...plan, { keys: [key, key], wildUsed: 0 }]);
             }
         }
     }
     // 用万能牌做将
     if (wildCount >= 2) {
-        const sets = tryFormSetsDetailed(counts, wildCount - 2, 4);
-        if (sets) {
-            const wilds = cards.filter(c => isWild(c, wildCard)).slice(0, 2);
-            return [...sets, wilds];
+        const plan = tryFormSetsPlan(counts, wildCount - 2, setsNeeded, new Set());
+        if (plan) {
+            return materializeHuPlan(cards, wildCard, [...plan, { keys: [], wildUsed: 2 }]);
         }
     }
     // 1张万能+1张普通
@@ -3071,11 +3501,9 @@ function tryGroupNormal(cards, wildCard) {
                 const newCounts = { ...counts };
                 newCounts[key] -= 1;
                 if (newCounts[key] === 0) delete newCounts[key];
-                const sets = tryFormSetsDetailed(newCounts, wildCount - 1, 4);
-                if (sets) {
-                    const oneCard = getCardsByKey(cards, key, 1, wildCard);
-                    const wild = cards.find(c => isWild(c, wildCard) && !oneCard.includes(c));
-                    return [...sets, [...oneCard, wild]];
+                const plan = tryFormSetsPlan(newCounts, wildCount - 1, setsNeeded, new Set());
+                if (plan) {
+                    return materializeHuPlan(cards, wildCard, [...plan, { keys: [key], wildUsed: 1 }]);
                 }
             }
         }
@@ -3084,25 +3512,26 @@ function tryGroupNormal(cards, wildCard) {
 }
 
 /**
- * 递归拆分面子，返回具体牌的二维数组
+ * 递归拆分面子，返回分组计划 [{ keys: [...], wildUsed: n }, ...]
  */
-function tryFormSetsDetailed(counts, wildCount, setsNeeded) {
+function tryFormSetsPlan(counts, wildCount, setsNeeded, failedMemo = new Set()) {
     if (setsNeeded === 0) {
         const remaining = Object.values(counts).reduce((s, c) => s + c, 0);
-        if (remaining === 0 && wildCount === 0) return [];
-        return null;
+        return (remaining === 0 && wildCount === 0) ? [] : null;
     }
 
-    const keys = Object.keys(counts);
+    const keys = sortCardKeys(Object.keys(counts));
     if (keys.length === 0) {
-        if (wildCount >= setsNeeded * 3) {
-            // 全用癞子凑，返回空占位
+        if (wildCount === setsNeeded * 3) {
             const result = [];
-            for (let i = 0; i < setsNeeded; i++) result.push([]);
+            for (let i = 0; i < setsNeeded; i++) result.push({ keys: [], wildUsed: 3 });
             return result;
         }
         return null;
     }
+
+    const memoKey = keys.map(k => `${k}:${counts[k]}`).join(',') + `|${wildCount}|${setsNeeded}`;
+    if (failedMemo.has(memoKey)) return null;
 
     const key = keys[0];
     const count = counts[key];
@@ -3113,8 +3542,8 @@ function tryFormSetsDetailed(counts, wildCount, setsNeeded) {
         const nc = { ...counts };
         nc[key] -= 3;
         if (nc[key] === 0) delete nc[key];
-        const sub = tryFormSetsDetailed(nc, wildCount, setsNeeded - 1);
-        if (sub) return [getCardsByKeyGlobal(key, 3), ...sub];
+        const sub = tryFormSetsPlan(nc, wildCount, setsNeeded - 1, failedMemo);
+        if (sub) return [{ keys: [key, key, key], wildUsed: 0 }, ...sub];
     }
 
     // 2张+1癞子=刻子
@@ -3122,23 +3551,23 @@ function tryFormSetsDetailed(counts, wildCount, setsNeeded) {
         const nc = { ...counts };
         nc[key] -= 2;
         if (nc[key] === 0) delete nc[key];
-        const sub = tryFormSetsDetailed(nc, wildCount - 1, setsNeeded - 1);
-        if (sub) return [getCardsByKeyGlobal(key, 2), ...sub];
+        const sub = tryFormSetsPlan(nc, wildCount - 1, setsNeeded - 1, failedMemo);
+        if (sub) return [{ keys: [key, key], wildUsed: 1 }, ...sub];
     }
 
     // 1张+2癞子=刻子
     if (count >= 1 && wildCount >= 2) {
         const nc = { ...counts };
-        delete nc[key];
-        const sub = tryFormSetsDetailed(nc, wildCount - 2, setsNeeded - 1);
-        if (sub) return [getCardsByKeyGlobal(key, 1), ...sub];
+        nc[key] -= 1;
+        if (nc[key] === 0) delete nc[key];
+        const sub = tryFormSetsPlan(nc, wildCount - 2, setsNeeded - 1, failedMemo);
+        if (sub) return [{ keys: [key], wildUsed: 2 }, ...sub];
     }
 
     // 顺子（数字牌）
     if (parsed && parsed.type === 'number') {
         const suit = parsed.suit;
         const rank = parsed.rank;
-        // 当前牌在顺子的3个位置
         const positions = [
             [rank, rank + 1, rank + 2],
             [rank - 1, rank, rank + 1],
@@ -3147,67 +3576,29 @@ function tryFormSetsDetailed(counts, wildCount, setsNeeded) {
         for (const pos of positions) {
             if (pos.some(r => r < 1 || r > 9)) continue;
             const sKeys = pos.map(r => `${suit}_${r}`);
-            // 检查是否有足够的牌
             let missing = 0;
+            const usedKeys = [];
             const nc = { ...counts };
             for (const sk of sKeys) {
                 if (nc[sk] && nc[sk] > 0) {
                     nc[sk]--;
                     if (nc[sk] === 0) delete nc[sk];
+                    usedKeys.push(sk);
                 } else {
                     missing++;
                 }
             }
             if (missing <= wildCount) {
-                const sub = tryFormSetsDetailed(nc, wildCount - missing, setsNeeded - 1);
+                const sub = tryFormSetsPlan(nc, wildCount - missing, setsNeeded - 1, failedMemo);
                 if (sub) {
-                    const setCards = sKeys.map(sk => getCardsByKeyGlobal(sk, 1)[0]).filter(Boolean);
-                    return [setCards, ...sub];
+                    return [{ keys: usedKeys, wildUsed: missing }, ...sub];
                 }
             }
         }
     }
 
-    // 3张癞子=1刻子
-    if (count === 1 && wildCount >= 2) {
-        const nc = { ...counts };
-        delete nc[key];
-        const sub = tryFormSetsDetailed(nc, wildCount - 2, setsNeeded - 1);
-        if (sub) return [getCardsByKeyGlobal(key, 1), ...sub];
-    }
-
+    failedMemo.add(memoKey);
     return null;
-}
-
-/**
- * 辅助：从全局牌池取N张指定key的牌
- */
-let _groupCardsPool = [];
-function getCardsByKeyGlobal(key, n) {
-    const result = [];
-    for (const c of _groupCardsPool) {
-        if (result.length >= n) break;
-        if (cardKey(c) === key) result.push(c);
-    }
-    return result;
-}
-
-/**
- * 辅助：从cards中取N张指定key的牌
- */
-function getCardsByKey(cards, key, n, wildCard) {
-    const result = [];
-    for (const c of cards) {
-        if (result.length >= n) break;
-        if (cardKey(c) === key) result.push(c);
-    }
-    // 不够的话用癞子补
-    while (result.length < n) {
-        const w = cards.find(c => isWild(c, wildCard) && !result.includes(c));
-        if (w) result.push(w);
-        else break;
-    }
-    return result;
 }
 
 /**

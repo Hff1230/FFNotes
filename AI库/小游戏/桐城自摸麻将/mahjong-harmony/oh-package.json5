@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "tongcheng-mahjong-harmony",
+  "version": "2.0.0",
+  "description": "桐城自摸麻将 - 鸿蒙NEXT局域网联机版（支持与安卓、电脑同桌联机）",
+  "dependencies": {},
+  "devDependencies": {}
+}

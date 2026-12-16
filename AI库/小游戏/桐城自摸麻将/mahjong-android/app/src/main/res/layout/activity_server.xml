@@ -1,47 +1,159 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:gravity="center"
-    android:padding="24dp"
-    android:background="#1a472a">
+    android:fillViewport="true"
+    android:background="#0d261a">
 
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="桐城自摸麻将"
-        android:textSize="32sp"
-        android:textColor="#ffd700"
-        android:textStyle="bold"
-        android:layout_marginBottom="32dp" />
-
-    <Button
-        android:id="@+id/btnCreateRoom"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="创建房间（作为服务器）"
-        android:padding="16dp"
-        android:textSize="18sp"
-        android:layout_marginBottom="16dp"
-        android:backgroundTint="#2d5a3d" />
+        android:orientation="vertical"
+        android:padding="20dp">
 
-    <Button
-        android:id="@+id/btnJoinRoom"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="加入房间"
-        android:padding="16dp"
-        android:textSize="18sp"
-        android:backgroundTint="#3d6b42" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="🀄 桐城自摸麻将"
+            android:textSize="28sp"
+            android:textColor="#f0c96b"
+            android:textStyle="bold"
+            android:gravity="center"
+            android:layout_marginTop="12dp" />
 
-    <TextView
-        android:id="@+id/tvStatus"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:textColor="#90ee90"
-        android:textSize="16sp"
-        android:layout_marginTop="24dp"
-        android:visibility="gone" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="纯手机局域网 / 热点联机 · 无需电脑 · 安卓鸿蒙互通"
+            android:textSize="13sp"
+            android:textColor="#b8d9c5"
+            android:gravity="center"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="18dp" />
 
-</LinearLayout>
+        <!-- 一键智能联机（自动找主机 / 无主机自动当主机） -->
+        <Button
+            android:id="@+id/btnSmartPlay"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="🎮 智能联机（自动加入或开启本机主机）"
+            android:padding="16dp"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:backgroundTint="#d49b24"
+            android:textColor="#1b1200"
+            android:layout_marginBottom="16dp" />
+
+        <!-- 局域网发现主机区 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="#153827"
+            android:padding="14dp"
+            android:layout_marginBottom="16dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:layout_marginBottom="8dp">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="📡 局域网可用主机"
+                    android:textSize="15sp"
+                    android:textColor="#f0c96b"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnRefreshScan"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:text="刷新扫描"
+                    android:textSize="12sp"
+                    android:backgroundTint="#255c40"
+                    android:textColor="#ffffff" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvScanStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="正在扫描局域网主机..."
+                android:textColor="#9dc2ad"
+                android:textSize="13sp"
+                android:layout_marginBottom="6dp" />
+
+            <LinearLayout
+                android:id="@+id/hostListContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </LinearLayout>
+
+        <!-- 本机主机控制区 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:background="#153827"
+            android:padding="14dp"
+            android:layout_marginBottom="16dp">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="🏠 本机主机模式"
+                android:textSize="15sp"
+                android:textColor="#f0c96b"
+                android:textStyle="bold"
+                android:layout_marginBottom="8dp" />
+
+            <TextView
+                android:id="@+id/tvStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="#90ee90"
+                android:textSize="13sp"
+                android:layout_marginBottom="10dp"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/btnCreateRoom"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="作为主机启动并进入游戏"
+                android:padding="14dp"
+                android:textSize="16sp"
+                android:backgroundTint="#247a52"
+                android:textColor="#ffffff" />
+
+            <Button
+                android:id="@+id/btnStopHost"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="停止本机主机"
+                android:padding="10dp"
+                android:textSize="14sp"
+                android:layout_marginTop="8dp"
+                android:backgroundTint="#8b2c2c"
+                android:textColor="#ffffff"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <!-- 手动连接入口 -->
+        <Button
+            android:id="@+id/btnJoinRoom"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="手动输入 IP 加入其他主机"
+            android:padding="14dp"
+            android:textSize="15sp"
+            android:backgroundTint="#2e5240"
+            android:textColor="#ffffff" />
+    </LinearLayout>
+</ScrollView>

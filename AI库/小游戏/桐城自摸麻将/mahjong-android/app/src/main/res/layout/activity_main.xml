@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
-    android:layout_height="match_parent">
+    android:layout_height="match_parent"
+    android:background="#0d261a">
 
     <LinearLayout
         android:id="@+id/loginLayout"
@@ -10,19 +11,28 @@
         android:orientation="vertical"
         android:gravity="center"
         android:padding="24dp"
-        android:background="#1a472a">
+        android:background="#0d261a">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="手动连接局域网主机"
+            android:textSize="22sp"
+            android:textColor="#f0c96b"
+            android:textStyle="bold"
+            android:layout_marginBottom="20dp" />
 
         <EditText
             android:id="@+id/etServerIp"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="服务器IP地址 (例如: 192.168.1.100)"
+            android:hint="主机IP地址 (例如: 192.168.1.100)"
             android:inputType="textUri"
             android:text="192.168.1.100"
             android:padding="12dp"
             android:textColor="#ffffff"
             android:textColorHint="#999999"
-            android:layout_marginBottom="8dp" />
+            android:layout_marginBottom="10dp" />
 
         <EditText
             android:id="@+id/etServerPort"
@@ -40,33 +50,50 @@
             android:id="@+id/btnConnect"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="连接"
-            android:padding="16dp"
-            android:textSize="18sp"
-            android:backgroundTint="#2d5a3d" />
+            android:text="连接进入游戏"
+            android:padding="14dp"
+            android:textSize="16sp"
+            android:backgroundTint="#247a52"
+            android:textColor="#ffffff" />
 
         <Button
             android:id="@+id/btnBack"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="返回"
-            android:padding="16dp"
-            android:textSize="18sp"
-            android:layout_marginTop="8dp"
-            android:backgroundTint="#3d6b42" />
+            android:text="返回主机列表"
+            android:padding="14dp"
+            android:textSize="15sp"
+            android:layout_marginTop="10dp"
+            android:backgroundTint="#2e5240"
+            android:textColor="#ffffff" />
     </LinearLayout>
+
+    <WebView
+        android:id="@+id/webView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/tvHostBanner"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="4dp"
+        android:paddingLeft="10dp"
+        android:paddingRight="10dp"
+        android:paddingTop="2dp"
+        android:paddingBottom="2dp"
+        android:background="#AA0d261a"
+        android:textColor="#f0c96b"
+        android:textSize="11sp"
+        android:visibility="gone" />
 
     <ProgressBar
         android:id="@+id/progressBar"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
-        android:visibility="gone" />
-
-    <WebView
-        android:id="@+id/webView"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
         android:visibility="gone" />
 
 </FrameLayout>
